@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an improvement or cross-platform contribution
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What friction does this solve?
+      description: Describe the workflow problem clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Optional design sketch, UX behavior, or invariants to keep.
+    validations:
+      required: true

@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a bug in agy-cockpit-server, agy-hud, or the Antigravity plugin
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `agy-cockpit-server --doctor`
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: Windows 11 24H2, 2 monitors (125% + 100% DPI), Antigravity vX.Y
+    validations:
+      required: true

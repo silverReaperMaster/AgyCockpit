@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <!-- Full-bleed taskbar optical footprint (6px..122px) aligned with 🔵 #38BDF8 Cockpit spine -->
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="#0F172A" stroke="#38BDF8" stroke-width="6"/>
+  <!-- Radar sweep sector (NE quadrant) -->
+  <path d="M64 64 L64 24 A40 40 0 0 1 94.9 38.6 Z" fill="#38BDF8" fill-opacity="0.28"/>
+  <!-- Outer & inner radar range rings -->
+  <circle cx="64" cy="64" r="40" stroke="#38BDF8" stroke-width="5.2"/>
+  <circle cx="64" cy="64" r="21" stroke="#64748B" stroke-width="3.5" stroke-dasharray="7 5.5"/>
+  <!-- Crosshair cardinal ticks -->
+  <path d="M64 17 V27 M64 101 V111 M17 64 H27 M101 64 H111" stroke="#7DD3FC" stroke-width="4.2" stroke-linecap="round"/>
+  <!-- Active radar sweep needle -->
+  <path d="M64 64 L92.5 38" stroke="#E0F2FE" stroke-width="5.2" stroke-linecap="round"/>
+  <!-- High-signal Attention / ask_architect ping blip -->
+  <circle cx="87" cy="42" r="9" fill="#F59E0B" stroke="#FEF3C7" stroke-width="3"/>
+  <!-- Center cockpit pivot -->
+  <circle cx="64" cy="64" r="6" fill="#38BDF8" stroke="#E0F2FE" stroke-width="2.4"/>
+</svg>

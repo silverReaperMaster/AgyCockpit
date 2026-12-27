@@ -1,0 +1,24 @@
+{
+  "todos_path": "",
+  "todo_cap": 20,
+  "auto_archive_done": false,
+  "close_triage_enabled": false,
+  "projects": [
+    {
+      "agy_project_id": "example-project-id-1",
+      "display_name": "VectorCore",
+      "color_icon": "🟠",
+      "spine_hex": "#f97316",
+      "lifecycle": "active",
+      "workspace_path": ""
+    },
+    {
+      "agy_project_id": "example-project-id-2",
+      "display_name": "SpecGraph",
+      "color_icon": "🟢",
+      "spine_hex": "#22c55e",
+      "lifecycle": "active",
+      "workspace_path": ""
+    }
+  ]
+}

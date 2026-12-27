@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: server/assets/package-lock.json
+
+      - name: Verify cockpit.html bundle freshness
+        shell: pwsh
+        run: |
+          Set-Location server/assets
+          npm ci
+          node build_cockpit.mjs
+          Set-Location ../..
+          git diff --exit-code server/assets/cockpit.html
+
+      - name: Scan tracked files for hardcoded user paths or private keys
+        shell: pwsh
+        run: |
+          $files = git ls-files | Where-Object { $_ -notmatch '\.(png|ico|lock)$' }
+          $pattern = '([A-Za-z]:\\[U]sers\\|[A-Za-z]:/[U]sers/|/home/[a-z0-9_-]+/|BEGIN [A-Z ]*PRIVATE KEY|ANTIGRAVITY_CSRF_TOKEN\s*=\s*"[^"]+")'
+          $hits = Select-String -Path $files -Pattern $pattern
+          if ($hits) {
+            $hits | ForEach-Object { Write-Error "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Release build
+        run: cargo build --release --workspace
