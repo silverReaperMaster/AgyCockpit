@@ -49,8 +49,7 @@ const BURN_10M_TOP_BURNERS: usize = 5;
 const BURN_10M_MAX_SUBAGENTS_PER_PARENT: usize = 4;
 const BURN_10M_BUCKET_MS: u64 = 2 * 60_000;
 const REFERENCE_INPUT_RATE: f64 = 3.00;
-const BLOAT_AVG_CONTEXT_THRESHOLD: u64 = 120_000;
-const BLOAT_TURNS_THRESHOLD: u64 = 40;
+const BLOAT_LATEST_CONTEXT_THRESHOLD: u64 = 180_000;
 const COLD_CACHE_HIT_THRESHOLD_PCT: f64 = 88.0;
 const COLD_CACHE_FRESH_PER_TURN_THRESHOLD: u64 = 25_000;
 
@@ -812,6 +811,8 @@ struct ConvAcc {
     cost: f64,
     carbon_turns: u64,
     last_24h: bool,
+    latest_ts: u64,
+    latest_context: u64,
     label: String,
 }
 
@@ -821,8 +822,8 @@ struct Conv10mAcc {
     latest_ts: u64,
     latest_model: String,
     latest_is_carbon: bool,
+    latest_context: u64,
     turns: u64,
-    total_turns: u64,
     fresh_in: u64,
     cache_read: u64,
     weighted_tokens: u64,
@@ -921,8 +922,8 @@ fn aggregate_snapshot(
             .or_else(|| (!tr.label.is_empty()).then(|| tr.label.clone()))
             .unwrap_or_else(|| tr.conv_id.chars().take(12).collect());
 
-        let (mut latest_ts, mut latest_model, mut latest_is_carbon, mut turns_in_win) =
-            (0u64, String::new(), false, 0u64);
+        let (mut latest_ts, mut latest_model, mut latest_is_carbon, mut latest_context, mut turns_in_win) =
+            (0u64, String::new(), false, 0u64, 0u64);
         let (mut chat_total_turns, mut chat_fresh_in, mut chat_cache_read) = (0u64, 0u64, 0u64);
         let mut last_activity_ms: u64 = 0;
         let mut events_in_win: u64 = 0;
@@ -960,6 +961,7 @@ fn aggregate_snapshot(
                 latest_ts = ts;
                 latest_model = t.raw_model.clone();
                 latest_is_carbon = t.is_carbon;
+                latest_context = t.fresh_in.saturating_add(t.cache_read);
             }
             if ts >= t_active_win {
                 turns_in_win += 1;
@@ -981,13 +983,13 @@ fn aggregate_snapshot(
                     b.latest_ts = ts;
                     b.latest_model = t.raw_model.clone();
                     b.latest_is_carbon = t.is_carbon;
+                    b.latest_context = t.fresh_in.saturating_add(t.cache_read);
                 }
                 b.turns += 1;
                 b.fresh_in += t.fresh_in;
                 b.cache_read += t.cache_read;
                 b.weighted_tokens = b.weighted_tokens.saturating_add(eff);
                 b.cost += t.cost;
-                b.total_turns = tr.turns.len() as u64;
             }
             if ts >= t_nd {
                 w_nd.add(t, Some(&tr.conv_id));
@@ -1000,6 +1002,10 @@ fn aggregate_snapshot(
                 if t.is_carbon { c.carbon_turns += 1; }
                 if c.label.is_empty() { c.label = display_label.clone(); }
                 if ts >= t_24h { c.last_24h = true; }
+                if ts >= c.latest_ts {
+                    c.latest_ts = ts;
+                    c.latest_context = t.fresh_in.saturating_add(t.cache_read);
+                }
             }
             if ts >= t_24h {
                 w_24h.add(t, Some(&tr.conv_id));
@@ -1024,8 +1030,7 @@ fn aggregate_snapshot(
             let cache_hit_pct = compute_cache_hit_pct(chat_fresh_in, chat_cache_read);
             let fresh_per_turn = chat_fresh_in.checked_div(chat_total_turns).unwrap_or(0);
             let is_high_tier = is_high_tier_model(&latest_model, latest_is_carbon);
-            let is_bloated =
-                avg_context >= BLOAT_AVG_CONTEXT_THRESHOLD || chat_total_turns >= BLOAT_TURNS_THRESHOLD;
+            let is_bloated = latest_context >= BLOAT_LATEST_CONTEXT_THRESHOLD;
             let is_cold_cache = is_high_tier
                 && chat_total_turns >= 3
                 && (cache_hit_pct < COLD_CACHE_HIT_THRESHOLD_PCT
@@ -1111,7 +1116,7 @@ fn aggregate_snapshot(
             out: c.out,
             api_equiv_usd: round2(c.cost),
         };
-        if c.last_24h && (c.turns >= 50 || avg_ctx >= 150_000) { compact_candidates.push(row.clone()); }
+        if c.last_24h && c.latest_context >= BLOAT_LATEST_CONTEXT_THRESHOLD { compact_candidates.push(row.clone()); }
         top_conversations.push(row);
     }
 
@@ -1222,12 +1227,10 @@ fn aggregate_snapshot(
             let avg_context = total_fresh_in.saturating_add(total_cache_read) / total_turns.max(1);
             let (cache_hit_pct, fresh_per_turn, is_high_tier, is_bloated, is_cold_cache) =
                 if let Some(ref s) = group.self_acc {
-                    let self_avg_ctx = s.fresh_in.saturating_add(s.cache_read) / s.turns.max(1);
                     let hit = compute_cache_hit_pct(s.fresh_in, s.cache_read);
                     let fpt = s.fresh_in / s.turns.max(1);
                     let hi = is_high_tier_model(&s.latest_model, s.latest_is_carbon);
-                    let bloat = self_avg_ctx >= BLOAT_AVG_CONTEXT_THRESHOLD
-                        || s.total_turns >= BLOAT_TURNS_THRESHOLD;
+                    let bloat = s.latest_context >= BLOAT_LATEST_CONTEXT_THRESHOLD;
                     let cold = hi
                         && s.turns >= 2
                         && (hit < COLD_CACHE_HIT_THRESHOLD_PCT
@@ -1473,8 +1476,8 @@ mod tests {
             .map(|i| ParsedTurn {
                 ts_ms: Some(now - (3 - i) * 30_000),
                 raw_model: "gemini-helium-high".into(),
-                fresh_in: 28_000,
-                cache_read: 112_000,
+                fresh_in: 40_000,
+                cache_read: 160_000,
                 out: 800,
                 cost: 0.15,
                 is_carbon: false,
@@ -1529,6 +1532,120 @@ mod tests {
         let cold_burner = snap.top_burners_10m.iter().find(|b| b.conversation_id == "conv_cold").unwrap();
         assert!(cold_burner.is_cold_cache);
         assert!(cold_burner.is_bloated);
+    }
+
+    #[test]
+    fn bloat_flag_clears_after_compact_and_ignores_turn_count() {
+        let now = 1_700_000_000_000u64;
+        let mut files = HashMap::new();
+
+        // 1) Chat had 60 heavy turns (220K ctx), then compacted down to 45K on the latest turn
+        let mut compacted_turns: Vec<ParsedTurn> = (0..60)
+            .map(|i| ParsedTurn {
+                ts_ms: Some(now - (61 - i) * 5_000),
+                raw_model: "gemini-4-neon-medium".into(),
+                fresh_in: 10_000,
+                cache_read: 210_000,
+                out: 400,
+                cost: 0.05,
+                is_carbon: false,
+            })
+            .collect();
+        compacted_turns.push(ParsedTurn {
+            ts_ms: Some(now - 2_000),
+            raw_model: "gemini-4-neon-medium".into(),
+            fresh_in: 45_000,
+            cache_read: 0,
+            out: 400,
+            cost: 0.05,
+            is_carbon: false,
+        });
+        files.insert(
+            PathBuf::from("compacted.jsonl"),
+            CachedTranscript {
+                modified_ms: now,
+                file_len: 100,
+                conv_id: "conv_compacted".into(),
+                label: "Post Compact".into(),
+                turns: compacted_turns,
+                activity_ts_ms: vec![now - 2_000],
+            },
+        );
+
+        // 2) Chat has 50 turns, all at 90K ctx (high step count, small prompt) -> NOT bloated
+        let many_small_turns: Vec<ParsedTurn> = (0..50)
+            .map(|i| ParsedTurn {
+                ts_ms: Some(now - (50 - i) * 5_000),
+                raw_model: "gemini-4-neon-medium".into(),
+                fresh_in: 5_000,
+                cache_read: 85_000,
+                out: 300,
+                cost: 0.03,
+                is_carbon: false,
+            })
+            .collect();
+        files.insert(
+            PathBuf::from("small.jsonl"),
+            CachedTranscript {
+                modified_ms: now,
+                file_len: 100,
+                conv_id: "conv_many_small".into(),
+                label: "Many Small".into(),
+                turns: many_small_turns,
+                activity_ts_ms: vec![now - 5_000],
+            },
+        );
+
+        // 3) Chat has only 2 turns, latest at 185K ctx -> bloated
+        let heavy_turns = vec![
+            ParsedTurn {
+                ts_ms: Some(now - 20_000),
+                raw_model: "gemini-4-neon-medium".into(),
+                fresh_in: 100_000,
+                cache_read: 0,
+                out: 400,
+                cost: 0.1,
+                is_carbon: false,
+            },
+            ParsedTurn {
+                ts_ms: Some(now - 5_000),
+                raw_model: "gemini-4-neon-medium".into(),
+                fresh_in: 5_000,
+                cache_read: 180_000,
+                out: 400,
+                cost: 0.1,
+                is_carbon: false,
+            },
+        ];
+        files.insert(
+            PathBuf::from("heavy.jsonl"),
+            CachedTranscript {
+                modified_ms: now,
+                file_len: 100,
+                conv_id: "conv_heavy".into(),
+                label: "Heavy Latest".into(),
+                turns: heavy_turns,
+                activity_ts_ms: vec![now - 5_000],
+            },
+        );
+
+        let snap = aggregate_snapshot(&files, &HashMap::new(), now, 7, 2, 10, false);
+
+        let compacted = snap.active_chats.iter().find(|c| c.conversation_id == "conv_compacted").unwrap();
+        assert!(!compacted.is_bloated);
+        let compacted_b = snap.top_burners_10m.iter().find(|b| b.conversation_id == "conv_compacted").unwrap();
+        assert!(!compacted_b.is_bloated);
+
+        let small = snap.active_chats.iter().find(|c| c.conversation_id == "conv_many_small").unwrap();
+        assert!(!small.is_bloated);
+
+        let heavy = snap.active_chats.iter().find(|c| c.conversation_id == "conv_heavy").unwrap();
+        assert!(heavy.is_bloated);
+        let heavy_b = snap.top_burners_10m.iter().find(|b| b.conversation_id == "conv_heavy").unwrap();
+        assert!(heavy_b.is_bloated);
+
+        assert_eq!(snap.compact_candidates.len(), 1);
+        assert_eq!(snap.compact_candidates[0].conversation_id, "conv_heavy");
     }
 
     #[test]
