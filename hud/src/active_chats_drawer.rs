@@ -7,9 +7,12 @@
 //!    - Do:        Maintain WS_EX_NOACTIVATE and MA_NOACTIVATE so Monitor-1 apps and games never lose keyboard or mouse focus.
 //!    - Never:     Never pull axum, tokio, or server crate dependencies into hud/.
 
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::d2d_renderer::{HudCanvas, Rgba, TextAlign, TextStyle, TextVAlign};
 use crate::layout::FlexRowRight;
-use crate::sse_client::{HudActiveChatRow, HudTokenBurnDto};
+use crate::sse_client::{HudActiveChatRow, HudTokenBurnDto, HudUnreadChatRow};
 use crate::todo_drawer::{HudAction, HudHitBox};
 use crate::win32_ffi::{RECT, parse_hex_color, rgb};
 
@@ -17,6 +20,110 @@ pub const MAX_VISIBLE_ACTIVE_CHAT_ROWS: usize = 8;
 pub const ACTIVE_CHATS_HEADER_H: i32 = 34;
 pub const ACTIVE_CHATS_ROW_H: i32 = 30;
 pub const ACTIVE_CHATS_BOTTOM_PAD: i32 = 10;
+
+/// Merged row shown inside the Active Chats drawer so unread chats outside the active window
+/// (e.g. manually marked unread on an older thread) still surface and clear live in `agy-hud`.
+pub struct DrawerChatRow<'a> {
+    pub conversation_id: &'a str,
+    pub project_id: &'a str,
+    pub project_name: &'a str,
+    pub spine_hex: &'a str,
+    pub label: &'a str,
+    pub model: &'a str,
+    pub last_turn_age_secs: u64,
+    pub is_carbon: bool,
+    pub is_running: bool,
+    pub recently_renamed: bool,
+    pub cache_hit_pct: f64,
+    pub is_bloated: bool,
+    pub is_cold_cache: bool,
+    pub is_unread: bool,
+    pub marked_as_unread: bool,
+    pub is_outside_window_unread: bool,
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn build_display_chat_rows<'a>(
+    active_chats: &'a [HudActiveChatRow],
+    unread_chats: &'a [HudUnreadChatRow],
+) -> Vec<DrawerChatRow<'a>> {
+    let now_ms = current_epoch_ms();
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(active_chats.len());
+    let mut out: Vec<DrawerChatRow<'a>> = Vec::with_capacity(active_chats.len() + unread_chats.len());
+
+    for c in active_chats {
+        seen.insert(c.conversation_id.as_str());
+        out.push(DrawerChatRow {
+            conversation_id: &c.conversation_id,
+            project_id: &c.project_id,
+            project_name: &c.project_name,
+            spine_hex: &c.spine_hex,
+            label: &c.label,
+            model: &c.model,
+            last_turn_age_secs: c.last_turn_age_secs,
+            is_carbon: c.is_carbon,
+            is_running: c.is_running,
+            recently_renamed: c.recently_renamed,
+            cache_hit_pct: c.cache_hit_pct,
+            is_bloated: c.is_bloated,
+            is_cold_cache: c.is_cold_cache,
+            is_unread: c.is_unread,
+            marked_as_unread: c.marked_as_unread,
+            is_outside_window_unread: false,
+        });
+    }
+
+    for u in unread_chats {
+        if !u.is_unread || seen.contains(u.conversation_id.as_str()) {
+            continue;
+        }
+        let age_secs = u
+            .last_modified_time_ms
+            .filter(|&ms| ms > 0 && now_ms > ms)
+            .map(|ms| ((now_ms - ms) / 1000) as u64)
+            .unwrap_or(0);
+        out.push(DrawerChatRow {
+            conversation_id: &u.conversation_id,
+            project_id: &u.project_id,
+            project_name: &u.project_name,
+            spine_hex: &u.spine_hex,
+            label: &u.label,
+            model: "",
+            last_turn_age_secs: age_secs,
+            is_carbon: false,
+            is_running: u.is_running,
+            recently_renamed: false,
+            cache_hit_pct: 0.0,
+            is_bloated: false,
+            is_cold_cache: false,
+            is_unread: true,
+            marked_as_unread: u.marked_as_unread,
+            is_outside_window_unread: true,
+        });
+    }
+    out
+}
+
+pub fn count_display_chat_rows(
+    active_chats: &[HudActiveChatRow],
+    unread_chats: &[HudUnreadChatRow],
+) -> usize {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(active_chats.len());
+    for c in active_chats {
+        seen.insert(c.conversation_id.as_str());
+    }
+    let extra = unread_chats
+        .iter()
+        .filter(|u| u.is_unread && !seen.contains(u.conversation_id.as_str()))
+        .count();
+    active_chats.len() + extra
+}
 
 pub fn preset_short_label(mins: u64) -> &'static str {
     match mins {
@@ -42,8 +149,13 @@ fn preset_empty_label(mins: u64) -> &'static str {
     }
 }
 
-pub fn compute_active_chats_drawer_height(chats: &[HudActiveChatRow], dropdown_open: bool) -> i32 {
-    let vis_rows = chats.len().clamp(1, MAX_VISIBLE_ACTIVE_CHAT_ROWS) as i32;
+pub fn compute_active_chats_drawer_height(
+    chats: &[HudActiveChatRow],
+    unread_chats: &[HudUnreadChatRow],
+    dropdown_open: bool,
+) -> i32 {
+    let row_cnt = count_display_chat_rows(chats, unread_chats);
+    let vis_rows = row_cnt.clamp(1, MAX_VISIBLE_ACTIVE_CHAT_ROWS) as i32;
     let normal = ACTIVE_CHATS_HEADER_H + vis_rows * ACTIVE_CHATS_ROW_H + ACTIVE_CHATS_BOTTOM_PAD;
     if dropdown_open {
         // Ensure the 3-item preset dropdown menu never clips even when 0–2 chats are visible.
@@ -105,8 +217,8 @@ fn strip_leading_color_emoji(label: &str) -> &str {
     trimmed
 }
 
-/// Returns true when an active chat row belongs to the current Main Priority Project.
-fn is_main_project_row(chat: &HudActiveChatRow, main_id: &str, main_name: &str) -> bool {
+/// Returns true when a drawer chat row belongs to the current Main Priority Project.
+fn is_main_project_row(chat: &DrawerChatRow<'_>, main_id: &str, main_name: &str) -> bool {
     let mid = main_id.trim();
     let mname = main_name.trim();
     if !mid.is_empty()
@@ -116,7 +228,7 @@ fn is_main_project_row(chat: &HudActiveChatRow, main_id: &str, main_name: &str) 
         return true;
     }
     if !mname.is_empty() && !chat.project_name.trim().is_empty() {
-        let cname = strip_leading_color_emoji(&chat.project_name);
+        let cname = strip_leading_color_emoji(chat.project_name);
         let target = strip_leading_color_emoji(mname);
         if cname.eq_ignore_ascii_case(target) {
             return true;
@@ -132,6 +244,8 @@ pub fn paint_active_chats_drawer(
     width: i32,
     y_top: i32,
     chats: &[HudActiveChatRow],
+    unread_chats: &[HudUnreadChatRow],
+    unread_count: usize,
     token_burn: Option<&HudTokenBurnDto>,
     main_project_id: &str,
     main_project_name: &str,
@@ -151,9 +265,10 @@ pub fn paint_active_chats_drawer(
         1.0,
     );
 
+    let display_rows = build_display_chat_rows(chats, unread_chats);
     let hdr_y1 = y_top + 5;
     let hdr_y2 = y_top + 29;
-    let total = chats.len();
+    let total = display_rows.len();
     let max_scroll = total.saturating_sub(MAX_VISIBLE_ACTIVE_CHAT_ROWS);
     let clamped_scroll = scroll.min(max_scroll);
     let win_m = token_burn
@@ -309,6 +424,11 @@ pub fn paint_active_chats_drawer(
     };
     let running_n = chats.iter().filter(|c| c.is_running).count();
     let short_win = preset_short_label(win_m);
+    let unread_suffix = if unread_count > 0 {
+        format!("  •  {unread_count} Unread")
+    } else {
+        String::new()
+    };
     let main_suffix = if has_main {
         format!("  •  ★ {main_lbl}")
     } else {
@@ -317,9 +437,9 @@ pub fn paint_active_chats_drawer(
     let hdr_title = if total > MAX_VISIBLE_ACTIVE_CHAT_ROWS {
         let start_n = clamped_scroll + 1;
         let end_n = (clamped_scroll + MAX_VISIBLE_ACTIVE_CHAT_ROWS).min(total);
-        format!("Active Chats (≤{short_win})  •  {total} Total  •  {running_n} Run  •  {start_n}–{end_n}{main_suffix}")
+        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Run{unread_suffix}  •  {start_n}–{end_n}{main_suffix}", chats.len())
     } else {
-        format!("Active Chats (≤{short_win})  •  {total} Total  •  {running_n} Running{main_suffix}")
+        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Running{unread_suffix}{main_suffix}", chats.len())
     };
     canvas.draw_text(
         RECT {
@@ -338,7 +458,7 @@ pub fn paint_active_chats_drawer(
     );
 
     let rows_top = y_top + ACTIVE_CHATS_HEADER_H;
-    if chats.is_empty() {
+    if display_rows.is_empty() {
         let empty_msg = format!(
             "No active chats in the last {} — auto-updates live.",
             preset_empty_label(win_m)
@@ -359,7 +479,7 @@ pub fn paint_active_chats_drawer(
             true,
         );
     } else {
-        for (idx, chat) in chats
+        for (idx, chat) in display_rows
             .iter()
             .skip(clamped_scroll)
             .take(MAX_VISIBLE_ACTIVE_CHAT_ROWS)
@@ -380,7 +500,7 @@ pub fn paint_active_chats_drawer(
             } else {
                 hover_idx == Some(idx_row_base)
             };
-            let selected = selected_chat_id == Some(chat.conversation_id.as_str());
+            let selected = selected_chat_id == Some(chat.conversation_id);
             let is_main = has_main && is_main_project_row(chat, main_project_id, main_project_name);
             let is_off_main = has_main && !is_main;
 
@@ -388,6 +508,8 @@ pub fn paint_active_chats_drawer(
                 Rgba::from_u8(23, 54, 92, 0.90)
             } else if hovered {
                 Rgba::from_u8(28, 42, 66, 0.80)
+            } else if chat.is_unread {
+                Rgba::from_u8(18, 36, 62, 0.62)
             } else if idx % 2 == 0 {
                 Rgba::from_u8(20, 28, 44, 0.50)
             } else {
@@ -401,11 +523,18 @@ pub fn paint_active_chats_drawer(
                     Rgba::from_u8(56, 189, 248, 0.95),
                     1.3,
                 );
+            } else if chat.is_unread {
+                canvas.stroke_rounded_rect(
+                    row_rc,
+                    6.0,
+                    Rgba::from_u8(56, 189, 248, 0.42),
+                    1.0,
+                );
             }
 
             // 3px (4px when selected) project color spine
             let spine_col =
-                Rgba::from_colorref(parse_hex_color(&chat.spine_hex, rgb(56, 189, 248)), 0.95);
+                Rgba::from_colorref(parse_hex_color(chat.spine_hex, rgb(56, 189, 248)), 0.95);
             canvas.fill_rounded_rect(
                 RECT {
                     left: ox + 11,
@@ -421,17 +550,17 @@ pub fn paint_active_chats_drawer(
                 },
             );
 
-            // Live running vs recently-renamed (blue cue) vs recent dot
+            // Live running vs unread / recently-renamed (blue cue) vs recent dot
             let dot_col = if chat.is_running {
                 Rgba::from_u8(74, 222, 128, 1.0)
-            } else if chat.recently_renamed || selected {
+            } else if chat.is_unread || chat.recently_renamed || selected {
                 Rgba::from_u8(56, 189, 248, 1.0)
             } else {
                 spine_col.with_alpha(0.80)
             };
             canvas.draw_glow_dot((ox + 25) as f32, (ry1 + ry2) as f32 * 0.5, 3.4, dot_col);
 
-            // Right badges via FlexRowRight: [RUN / Age] + [Model]
+            // Right badges via FlexRowRight: [RUN / Age] + [Model] (or older unread badge)
             let mut rrow = FlexRowRight::new(ox + width - 16, ry1 + 4, ry2 - 4, 6);
 
             let rc_state = rrow.take(62);
@@ -456,22 +585,38 @@ pub fn paint_active_chats_drawer(
                 );
             }
 
-            let model_lbl = short_model_label(&chat.model, chat.is_carbon);
-            let rc_model = rrow.take(66);
-            let (m_bg, m_brd, m_fg) = if chat.is_carbon {
-                (
-                    Rgba::from_u8(54, 38, 14, 0.92),
-                    Rgba::from_u8(245, 158, 11, 0.88),
-                    Rgba::from_u8(253, 230, 138, 1.0),
-                )
-            } else {
-                (
-                    Rgba::from_u8(16, 36, 60, 0.90),
-                    Rgba::from_u8(56, 189, 248, 0.72),
-                    Rgba::from_u8(186, 230, 253, 1.0),
-                )
-            };
-            canvas.draw_badge_pill(rc_model, &model_lbl, m_bg, m_brd, m_fg, TextStyle::Small);
+            if !chat.is_outside_window_unread {
+                let model_lbl = short_model_label(chat.model, chat.is_carbon);
+                let rc_model = rrow.take(66);
+                let (m_bg, m_brd, m_fg) = if chat.is_carbon {
+                    (
+                        Rgba::from_u8(54, 38, 14, 0.92),
+                        Rgba::from_u8(245, 158, 11, 0.88),
+                        Rgba::from_u8(253, 230, 138, 1.0),
+                    )
+                } else {
+                    (
+                        Rgba::from_u8(16, 36, 60, 0.90),
+                        Rgba::from_u8(56, 189, 248, 0.72),
+                        Rgba::from_u8(186, 230, 253, 1.0),
+                    )
+                };
+                canvas.draw_badge_pill(rc_model, &model_lbl, m_bg, m_brd, m_fg, TextStyle::Small);
+            }
+
+            if chat.is_unread {
+                let unread_w = if chat.marked_as_unread { 68 } else { 60 };
+                let rc_unread = rrow.take(unread_w);
+                let unread_lbl = if chat.marked_as_unread { "UNREAD*" } else { "UNREAD" };
+                canvas.draw_badge_pill(
+                    rc_unread,
+                    unread_lbl,
+                    Rgba::from_u8(14, 52, 88, 0.96),
+                    Rgba::from_u8(56, 189, 248, 0.95),
+                    Rgba::from_u8(224, 242, 254, 1.0),
+                    TextStyle::Bold,
+                );
+            }
 
             if chat.is_bloated {
                 let rc_bloat = rrow.take(66);
@@ -497,7 +642,7 @@ pub fn paint_active_chats_drawer(
             // Push full-row selection AFTER nested `/compact` pill so first-match hit testing hits `/compact` first.
             hits.push(HudHitBox {
                 rect: row_rc,
-                action: HudAction::SelectActiveChat(chat.conversation_id.clone()),
+                action: HudAction::SelectActiveChat(chat.conversation_id.to_string()),
             });
 
             if chat.is_cold_cache {
@@ -541,7 +686,7 @@ pub fn paint_active_chats_drawer(
             let base_proj = if chat.project_name.is_empty() {
                 "—"
             } else {
-                chat.project_name.as_str()
+                chat.project_name
             };
             let proj_display = if is_main {
                 format!("★ {base_proj}")
@@ -559,7 +704,7 @@ pub fn paint_active_chats_drawer(
                 TextStyle::Bold,
                 if is_main {
                     Rgba::from_u8(253, 224, 71, 1.0)
-                } else if selected {
+                } else if selected || chat.is_unread {
                     Rgba::from_u8(186, 230, 253, 1.0)
                 } else if is_off_main {
                     Rgba::from_u8(148, 163, 184, 0.76)
@@ -573,7 +718,7 @@ pub fn paint_active_chats_drawer(
             );
 
             // Chat title column
-            let clean_title = strip_leading_color_emoji(&chat.label);
+            let clean_title = strip_leading_color_emoji(chat.label);
             let display_title = if selected {
                 format!("▸ {clean_title}")
             } else {
@@ -587,12 +732,12 @@ pub fn paint_active_chats_drawer(
                     bottom: ry2,
                 },
                 &display_title,
-                if chat.is_running || selected || is_main {
+                if chat.is_running || chat.is_unread || selected || is_main {
                     TextStyle::Bold
                 } else {
                     TextStyle::Small
                 },
-                if chat.is_running || selected {
+                if chat.is_running || chat.is_unread || selected {
                     Rgba::from_u8(248, 250, 252, 1.0)
                 } else if is_off_main {
                     Rgba::from_u8(203, 213, 225, 0.72)
@@ -666,6 +811,37 @@ mod tests {
         assert_eq!(preset_short_label(10), "10m");
         assert_eq!(preset_short_label(60), "1h");
         assert_eq!(preset_short_label(240), "4h");
-        assert!(compute_active_chats_drawer_height(&[], true) >= 130);
+        assert!(compute_active_chats_drawer_height(&[], &[], true) >= 130);
+    }
+
+    #[test]
+    fn display_rows_deduplicate_active_and_include_older_unread_chats() {
+        let active = vec![super::HudActiveChatRow {
+            conversation_id: "c1".to_string(),
+            is_unread: true,
+            ..Default::default()
+        }];
+        let unread = vec![
+            super::HudUnreadChatRow {
+                conversation_id: "c1".to_string(),
+                is_unread: true,
+                ..Default::default()
+            },
+            super::HudUnreadChatRow {
+                conversation_id: "c2".to_string(),
+                is_unread: true,
+                marked_as_unread: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(super::count_display_chat_rows(&active, &unread), 2);
+        let rows = super::build_display_chat_rows(&active, &unread);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].is_outside_window_unread);
+        assert!(rows[1].is_outside_window_unread && rows[1].marked_as_unread);
+        assert!(
+            compute_active_chats_drawer_height(&active, &unread, false)
+                > compute_active_chats_drawer_height(&active, &[], false)
+        );
     }
 }

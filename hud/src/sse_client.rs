@@ -393,6 +393,34 @@ pub struct HudSnapshotDto {
     pub token_burn: Option<HudTokenBurnDto>,
     #[serde(default)]
     pub active_chats: Vec<HudActiveChatRow>,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub unread_chats: Vec<HudUnreadChatRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HudUnreadChatRow {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
+    #[serde(default)]
+    pub spine_hex: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub marked_as_unread: bool,
+    #[serde(default)]
+    pub last_user_view_time_ms: Option<i64>,
+    #[serde(default)]
+    pub last_modified_time_ms: Option<i64>,
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,6 +461,12 @@ pub struct HudActiveChatRow {
     pub is_bloated: bool,
     #[serde(default)]
     pub is_cold_cache: bool,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub marked_as_unread: bool,
+    #[serde(default)]
+    pub last_user_view_time_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +474,7 @@ pub struct HudRuntimeState {
     pub connected: bool,
     pub snapshot: HudSnapshotDto,
     pub active_chats: Vec<HudActiveChatRow>,
+    pub unread_chats: Vec<HudUnreadChatRow>,
     pub last_feedback: String,
     pub feedback_until_tick: u64,
     pub pending_hud_pos: Option<(u64, i32, i32)>,
@@ -457,8 +492,11 @@ impl Default for HudRuntimeState {
                 todos: HudTodosSnapshotDto::default(),
                 token_burn: None,
                 active_chats: Vec::new(),
+                unread_count: 0,
+                unread_chats: Vec::new(),
             },
             active_chats: Vec::new(),
+            unread_chats: Vec::new(),
             last_feedback: String::new(),
             feedback_until_tick: 0,
             pending_hud_pos: None,
@@ -601,6 +639,7 @@ fn apply_snapshot_preserving_pending_pos(guard: &mut HudRuntimeState, mut snap: 
     }
     guard.connected = true;
     guard.active_chats = snap.active_chats.clone();
+    guard.unread_chats = snap.unread_chats.clone();
     guard.snapshot = snap;
 }
 
@@ -1169,6 +1208,7 @@ mod tests {
             todos: HudTodosSnapshotDto::default(),
             token_burn: None,
             active_chats: Vec::new(),
+            ..HudSnapshotDto::default()
         };
         apply_snapshot_preserving_pending_pos(&mut st, stale);
         assert!(st.connected);
@@ -1187,6 +1227,7 @@ mod tests {
             todos: HudTodosSnapshotDto::default(),
             token_burn: None,
             active_chats: Vec::new(),
+            ..HudSnapshotDto::default()
         };
         apply_snapshot_preserving_pending_pos(&mut st, fresh);
         assert_eq!(st.snapshot.focus.hud_x, 0);

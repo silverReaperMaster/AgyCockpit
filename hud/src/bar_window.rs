@@ -17,7 +17,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use crate::active_chats_drawer::{
-    MAX_VISIBLE_ACTIVE_CHAT_ROWS, compute_active_chats_drawer_height,
+    MAX_VISIBLE_ACTIVE_CHAT_ROWS, compute_active_chats_drawer_height, count_display_chat_rows,
 };
 use crate::bar_paint::{
     AskCardUiState, MAX_VISIBLE_TRIAGE_ROWS, compute_ask_card_height, paint_hud_frame,
@@ -552,6 +552,7 @@ fn compute_target_window_height(
         ActiveDrawer::ActiveChats => {
             base + compute_active_chats_drawer_height(
                 &st.active_chats,
+                &st.unread_chats,
                 drawer.active_window_dropdown_open,
             )
         }
@@ -815,7 +816,7 @@ fn scroll_hud_by(hwnd: HWND, delta_rows: i32) {
                 .shared
                 .as_ref()
                 .and_then(|s| s.lock().ok())
-                .map(|st| st.active_chats.len())
+                .map(|st| count_display_chat_rows(&st.active_chats, &st.unread_chats))
                 .unwrap_or(0);
             let max_scroll = total.saturating_sub(MAX_VISIBLE_ACTIVE_CHAT_ROWS);
             let cur = ui.drawer.active_chats_scroll.min(max_scroll) as i32;
@@ -886,7 +887,7 @@ fn dispatch_click(hwnd: HWND, x: i32, y: i32) {
             }
             fire_ask_resolution(shared, hwnd_bits, ask_id, choice, is_hygiene);
         }
-        HudAction::ToggleActiveChatsDrawer => {
+        HudAction::ToggleActiveChatsDrawer | HudAction::OpenUnreadChats => {
             if let Ok(mut ui) = BAR_UI.lock() {
                 ui.drawer.active.toggle(ActiveDrawer::ActiveChats);
                 ui.drawer.active_window_dropdown_open = false;

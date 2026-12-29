@@ -1007,16 +1007,24 @@ pub fn paint_hud_frame(
     canvas.draw_grip_dots(ox + 10, oy + 12, Rgba::from_u8(148, 163, 184, 0.55));
 
     if minimized {
+        let unread_n = state_snap.snapshot.unread_count;
         let c_short = match &state_snap.snapshot.token_burn {
             Some(b) => {
                 let cap = if b.carbon_chat_cap == 0 { 2 } else { b.carbon_chat_cap };
                 let act = b.active_chats_10m.max(b.active_carbon_count);
                 if b.status == "RED_CARBON_ALARM" {
-                    format!("A:{act} • !C:{}/{}", b.active_carbon_count, cap)
+                    if unread_n > 0 {
+                        format!("A:{act} • {unread_n}U • !C:{}/{}", b.active_carbon_count, cap)
+                    } else {
+                        format!("A:{act} • !C:{}/{}", b.active_carbon_count, cap)
+                    }
+                } else if unread_n > 0 {
+                    format!("A:{act} • {unread_n}U • C:{}/{}", b.active_carbon_count, cap)
                 } else {
                     format!("A:{act} • C:{}/{}", b.active_carbon_count, cap)
                 }
             }
+            None if unread_n > 0 => format!("A:… • {unread_n}U • C:…"),
             None => "A:… • C:…".to_string(),
         };
         let (dot_col, mini_fg, mini_lbl) = if !state_snap.last_feedback.is_empty() {
@@ -1262,6 +1270,31 @@ pub fn paint_hud_frame(
         TextStyle::Bold,
     );
 
+    // Unread indicator pill — shown ONLY when >= 1 unarchived top-level chat is unread; clears live when read in Antigravity Desktop.
+    let unread_n = state_snap.snapshot.unread_count;
+    if unread_n > 0 {
+        let unread_lbl = format!("● {unread_n}");
+        let unread_w = if unread_n >= 100 { 60 } else { 48 };
+        let idx_unread = new_hits.len();
+        let rc_unread = top_row.take(unread_w);
+        new_hits.push(HudHitBox {
+            rect: rc_unread,
+            action: HudAction::OpenUnreadChats,
+        });
+        canvas.draw_pill_btn(
+            rc_unread,
+            &unread_lbl,
+            if hover_idx == Some(idx_unread) || chats_open {
+                Rgba::from_u8(20, 68, 112, 0.96)
+            } else {
+                Rgba::from_u8(14, 52, 88, 0.92)
+            },
+            Rgba::from_u8(56, 189, 248, 0.96),
+            Rgba::from_u8(224, 242, 254, 1.0),
+            TextStyle::Bold,
+        );
+    }
+
     // Calm neutral monochrome fixed-10m consumption sparkline pill (`10m ▁▂▄▆█ 184k`)
     let burn_10m_open = drawer.active == ActiveDrawer::Burn10m;
     let idx_burn_10m = new_hits.len();
@@ -1378,6 +1411,8 @@ pub fn paint_hud_frame(
                 w,
                 drawer_top,
                 &state_snap.active_chats,
+                &state_snap.unread_chats,
+                state_snap.snapshot.unread_count,
                 state_snap.snapshot.token_burn.as_ref(),
                 &state_snap.snapshot.focus.main_project_id,
                 &state_snap.snapshot.focus.main_project_name,
