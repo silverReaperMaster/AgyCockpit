@@ -281,8 +281,6 @@ pub struct HudTodosSnapshotDto {
     pub queue: Vec<HudTodoItemDto>,
     #[serde(default)]
     pub recent_done: Vec<HudTodoItemDto>,
-    #[serde(default)]
-    pub sidetracks: Vec<HudTodoItemDto>,
 }
 
 fn default_todo_cap() -> usize {
@@ -303,7 +301,6 @@ impl Default for HudTodosSnapshotDto {
             top_focus: Vec::new(),
             queue: Vec::new(),
             recent_done: Vec::new(),
-            sidetracks: Vec::new(),
         }
     }
 }
@@ -1168,10 +1165,6 @@ pub fn optimistic_toggle_todo(shared: &SharedHudState, item_id: &str) {
         it.done = true;
         td.recent_done.insert(0, it);
         td.active_count = td.top_focus.len() + td.queue.len();
-    } else if let Some(pos) = td.sidetracks.iter().position(|i| i.id == item_id) {
-        let mut it = td.sidetracks.remove(pos);
-        it.done = true;
-        td.recent_done.insert(0, it);
     } else if let Some(pos) = td.recent_done.iter().position(|i| i.id == item_id) {
         let mut it = td.recent_done.remove(pos);
         it.done = false;

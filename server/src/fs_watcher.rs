@@ -2,7 +2,7 @@
 //! - @file:      server/src/fs_watcher.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Zero-crate Win32 `ReadDirectoryChangesW` source watchers (`TODOS.md`, Active `SIDETRACKS.md`, `brain/*/transcript.jsonl`, `conversation_summaries.db`, `projects/*.json`) with debounced SSE + `hud_state.json` emission.
+//!    - Summary:   Zero-crate Win32 `ReadDirectoryChangesW` source watchers (`TODOS.md`, `brain/*/transcript.jsonl`, `conversation_summaries.db`, `projects/*.json`) with debounced SSE + `hud_state.json` emission.
 //! 3. INVARIANTS & CONSTRAINTS:
 //!    - Do:        Never watch Active project workspaces recursively (`bWatchSubtree = 0`) so `cargo build` and `git` activity never flood notifications.
 //!    - Do:        Keep `FILE_NOTIFY_INFORMATION` buffers 4-byte aligned and bounds-checked.
@@ -51,7 +51,7 @@ pub fn is_relevant_todos_change(rel_name: &str, todos_filename: &str) -> bool {
         return false;
     }
     let target = todos_filename.trim().to_ascii_lowercase();
-    fname == "sidetracks.md" || (!target.is_empty() && fname == target)
+    !target.is_empty() && fname == target
 }
 
 pub fn is_relevant_brain_change(rel_path: &str) -> bool {
@@ -351,15 +351,6 @@ fn register_todo_dirs(
             }
         }
     }
-    if let Ok(fast) = store.build_fast_todos_snapshot(None) {
-        for src in store.collect_active_sidetrack_sources(&fast.projects) {
-            if let Some(parent) = src.sidetracks_path.parent()
-                && parent.is_dir()
-            {
-                dirs_to_watch.push(parent.to_path_buf());
-            }
-        }
-    }
 
     for dir in dirs_to_watch {
         let key = norm_dir_key(&dir);
@@ -410,21 +401,15 @@ pub fn spawn_source_watchers(store: CockpitStore) {
     // 4. Non-recursive annotations watcher (`~/.gemini/antigravity/annotations/*.pbtxt`) for instant read/unread sync
     spawn_annotations_watcher(annotations_dir_path(), tx.clone());
 
-    // 5. Initial dynamic non-recursive `TODOS.md` + Active `SIDETRACKS.md` directory watchers
+    // 5. Initial dynamic non-recursive `TODOS.md` directory watcher
     register_todo_dirs(&store, &mut registered_todo_dirs, &todos_fname, &tx);
 
-    // Re-scan dynamic todo/sidetrack directories when project config or lifecycle changes via API/MCP.
+    // Re-scan dynamic `TODOS.md` directory when config changes via API/MCP.
     let mut ev_rx = store.subscribe_events();
     let rescan_tx = tx.clone();
     tokio::spawn(async move {
         while let Ok(ev) = ev_rx.recv().await {
-            if ev.kind == "cockpit_updated"
-                && (ev.path == "config"
-                    || ev.path == "active"
-                    || ev.path == "parked"
-                    || ev.path == "unused"
-                    || ev.path == "auto")
-            {
+            if ev.kind == "cockpit_updated" && ev.path == "config" {
                 let _ = rescan_tx.send(WatchSignal::Projects);
             }
         }
@@ -560,7 +545,7 @@ mod tests {
     #[test]
     fn filters_relevant_files_and_ignores_temp_or_unrelated_writes() {
         assert!(is_relevant_todos_change("TODOS.md", "TODOS.md"));
-        assert!(is_relevant_todos_change("sidetracks.md", "TODOS.md"));
+        assert!(!is_relevant_todos_change("sidetracks.md", "TODOS.md"));
         assert!(!is_relevant_todos_change("TODOS.md.tmp.1234", "TODOS.md"));
         assert!(!is_relevant_todos_change("server/src/main.rs", "TODOS.md"));
 

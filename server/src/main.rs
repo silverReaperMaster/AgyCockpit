@@ -195,7 +195,7 @@ async fn run_server(
         store.ensure_hud_running_if_enabled();
     }
 
-    // Native Win32 ReadDirectoryChangesW source watchers (TODOS.md, Active SIDETRACKS.md, brain/, summaries.db, projects/*.json).
+    // Native Win32 ReadDirectoryChangesW source watchers (TODOS.md, brain/, summaries.db, projects/*.json).
     fs_watcher::spawn_source_watchers(store.clone());
 
     // Zero-idle-cost Antigravity bridge poller (only calls GetConversation while >=1 session is Running).

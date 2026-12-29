@@ -2,7 +2,7 @@
 //! - @file:      hud/src/spark_popup.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   4-second `[+Todo/Spark]` topmost input popup capturing `GetForegroundWindow()`, dumping text to `TODOS.md`, and restoring previous app focus.
+//!    - Summary:   4-second `[+Todo]` topmost input popup capturing `GetForegroundWindow()`, dumping text to `TODOS.md`, and restoring previous app focus.
 //! 3. INVARIANTS & CONSTRAINTS:
 //!    - Do:        Maintain WS_EX_NOACTIVATE and MA_NOACTIVATE so Monitor-1 apps and games never lose keyboard or mouse focus.
 //!    - Do:        Guard single-instance execution via CreateMutexW Local\AgyCockpitMonitor2HudSingleton.
@@ -50,7 +50,7 @@ pub fn init_spark_popup(hinstance: HINSTANCE, main_bar_hwnd: HWND, shared: Share
         };
         RegisterClassExW(&wc);
 
-        let title = to_wide("Todo / Spark");
+        let title = to_wide("Quick Todo");
         let popup = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls_name.as_ptr(),
@@ -90,7 +90,7 @@ pub fn init_spark_popup(hinstance: HINSTANCE, main_bar_hwnd: HWND, shared: Share
             hinstance,
             null_mut(),
         );
-        let cue = to_wide("Add todo or spark… (Enter saves • Esc cancels)");
+        let cue = to_wide("Add todo… (Enter saves • Esc cancels)");
         SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
         let face = to_wide("Segoe UI");
         let font = CreateFontW(

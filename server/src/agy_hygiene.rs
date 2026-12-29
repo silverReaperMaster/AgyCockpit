@@ -1012,13 +1012,13 @@ impl CockpitStore {
         req: TodosMutateRequest,
     ) -> Result<CockpitFullSnapshot, String> {
         let fast_before = self.build_fast_todos_snapshot(None)?;
-        let active_sources = self.collect_all_workspace_sidetrack_sources(&fast_before.projects);
+        let project_metas = self.collect_project_spine_metas(&fast_before.projects);
         let todos_path = (!fast_before.focus.todos_path.trim().is_empty())
             .then(|| PathBuf::from(&fast_before.focus.todos_path));
         let is_read_only = matches!(req.op.trim(), "" | "read" | "list");
         let updated_todos = mutate_todos_with_cap(
             todos_path.as_deref(),
-            &active_sources,
+            &project_metas,
             &req,
             fast_before.focus.todo_cap,
         )?;

@@ -2,7 +2,7 @@
 //! - @file:      server/src/agy_todos.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Machine-local AuDHD `< 20`-cap Todo & Active-Project Sidetrack Markdown parser, Top-3 Focus manager, MCP checklist formatter, and `< 2 ms` atomic file writer.
+//!    - Summary:   Machine-local AuDHD `< 20`-cap single-file `TODOS.md` Markdown parser, Top-3 Focus manager, MCP checklist formatter, and `< 2 ms` atomic file writer.
 //! 3. INVARIANTS & CONSTRAINTS:
 //!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
 //!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
@@ -16,24 +16,23 @@ pub const TODO_ACTIVE_CAP: usize = 20;
 pub const TOP_FOCUS_CAP: usize = 3;
 const MAX_RECENT_DONE: usize = 15;
 
-/// Source metadata for an Active project's `<workspace>/SIDETRACKS.md`.
+/// Lightweight project metadata used only to color-code `[Project]` tags inside `TODOS.md`.
 #[derive(Debug, Clone)]
-pub struct ActiveSidetrackSource {
+pub struct ProjectSpineMeta {
     pub project_id: String,
     pub project_name: String,
     pub color_icon: String,
     pub spine_hex: String,
-    pub sidetracks_path: PathBuf,
 }
 
-/// Single parsed checkbox item from `TODOS.md` or an Active project's `SIDETRACKS.md`.
+/// Single parsed checkbox item from `TODOS.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CockpitTodoItem {
     pub id: String,
     pub text: String,
     pub done: bool,
     pub top_focus: bool,
-    /// `"todos"` or `"sidetrack"`
+    /// `"todos"`
     pub source_kind: String,
     pub project_id: String,
     pub project_name: String,
@@ -53,7 +52,6 @@ pub struct CockpitTodosSnapshot {
     pub top_focus: Vec<CockpitTodoItem>,
     pub queue: Vec<CockpitTodoItem>,
     pub recent_done: Vec<CockpitTodoItem>,
-    pub sidetracks: Vec<CockpitTodoItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
 }
@@ -76,9 +74,6 @@ pub struct TodosMutateRequest {
     pub match_text: String,
     #[serde(default)]
     pub top_focus: bool,
-    /// Optional Active project ID or project name when routing to `<workspace>/SIDETRACKS.md`.
-    #[serde(default)]
-    pub target_project_id: String,
     /// Optional project tag (e.g. `"Frontend"`, `"VectorCore"`) to decorate a `TODOS.md` item with `[Project]` color spine.
     #[serde(default)]
     pub project: String,
@@ -203,7 +198,7 @@ fn infer_project_tag_meta(
     text: &str,
     default_icon: &str,
     default_hex: &str,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
 ) -> (String, String, String, String) {
     let trimmed = text.trim_start();
     let tag_candidate = if let Some(rest) = trimmed.strip_prefix("**[") {
@@ -218,7 +213,7 @@ fn infer_project_tag_meta(
         let tag_clean = raw_tag.trim();
         let low = tag_clean.to_ascii_lowercase();
         if !low.is_empty() {
-            for src in active_sources {
+            for src in project_metas {
                 let s_low = src.project_name.to_ascii_lowercase();
                 if low == s_low || low.starts_with(&s_low) || s_low.contains(&low) {
                     return (
@@ -246,18 +241,19 @@ fn infer_project_tag_meta(
     )
 }
 
-/// Loads `TODOS.md` (if configured) plus unchecked `- [ ]` items from all Active projects' `SIDETRACKS.md`.
+/// Loads the single local `TODOS.md` (if configured).
+#[cfg(test)]
 pub fn load_todos_snapshot(
     todos_path: Option<&Path>,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
     notice: Option<String>,
 ) -> CockpitTodosSnapshot {
-    load_todos_snapshot_with_cap(todos_path, active_sources, notice, TODO_ACTIVE_CAP)
+    load_todos_snapshot_with_cap(todos_path, project_metas, notice, TODO_ACTIVE_CAP)
 }
 
 pub fn load_todos_snapshot_with_cap(
     todos_path: Option<&Path>,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
     notice: Option<String>,
     todo_cap: usize,
 ) -> CockpitTodosSnapshot {
@@ -277,7 +273,7 @@ pub fn load_todos_snapshot_with_cap(
         let doc = parse_todos_file(tp);
         for (idx, text) in doc.top_items.into_iter().enumerate() {
             let (pid, pname, picon, phex) =
-                infer_project_tag_meta(&text, "🎯", "#38bdf8", active_sources);
+                infer_project_tag_meta(&text, "🎯", "#38bdf8", project_metas);
             snap.top_focus.push(CockpitTodoItem {
                 id: format!("todos::top::{idx}"),
                 text,
@@ -293,7 +289,7 @@ pub fn load_todos_snapshot_with_cap(
         }
         for (idx, text) in doc.queue_items.into_iter().enumerate() {
             let (pid, pname, picon, phex) =
-                infer_project_tag_meta(&text, "📋", "#64748b", active_sources);
+                infer_project_tag_meta(&text, "📋", "#64748b", project_metas);
             snap.queue.push(CockpitTodoItem {
                 id: format!("todos::queue::{idx}"),
                 text,
@@ -309,7 +305,7 @@ pub fn load_todos_snapshot_with_cap(
         }
         for (idx, text) in doc.done_items.into_iter().enumerate() {
             let (pid, pname, picon, phex) =
-                infer_project_tag_meta(&text, "✓", "#22c55e", active_sources);
+                infer_project_tag_meta(&text, "✓", "#22c55e", project_metas);
             snap.recent_done.push(CockpitTodoItem {
                 id: format!("todos::done::{idx}"),
                 text,
@@ -326,30 +322,6 @@ pub fn load_todos_snapshot_with_cap(
         snap.active_count = snap.top_focus.len() + snap.queue.len();
     }
 
-    for src in active_sources {
-        let Ok(raw) = fs::read_to_string(&src.sidetracks_path) else {
-            continue;
-        };
-        for (line_idx, line) in raw.lines().enumerate() {
-            if let Some((done, text)) = parse_checkbox_line(line)
-                && !done
-            {
-                snap.sidetracks.push(CockpitTodoItem {
-                    id: format!("side::{}::{line_idx}", src.project_id),
-                    text,
-                    done: false,
-                    top_focus: false,
-                    source_kind: "sidetrack".to_string(),
-                    project_id: src.project_id.clone(),
-                    project_name: src.project_name.clone(),
-                    project_icon: src.color_icon.clone(),
-                    spine_hex: src.spine_hex.clone(),
-                    line_index: line_idx,
-                });
-            }
-        }
-    }
-
     snap
 }
 
@@ -361,11 +333,10 @@ pub fn format_todos_markdown(snap: &CockpitTodosSnapshot) -> String {
         lines.push(String::new());
     }
     lines.push(format!(
-        "# Todo Checklist ({}/{} Active Cap · {} Top Focus · {} Project Sidetracks · {} Recently Done)",
+        "# Todo Checklist ({}/{} Active Cap · {} Top Focus · {} Recently Done)",
         snap.active_count,
         snap.cap,
         snap.top_focus.len(),
-        snap.sidetracks.len(),
         snap.recent_done.len()
     ));
 
@@ -389,17 +360,6 @@ pub fn format_todos_markdown(snap: &CockpitTodosSnapshot) -> String {
         }
     }
 
-    if !snap.sidetracks.is_empty() {
-        lines.push(String::new());
-        lines.push(format!("## 🧭 Active Project Sidetracks ({})", snap.sidetracks.len()));
-        for item in &snap.sidetracks {
-            lines.push(format!(
-                "- [ ] `{}` ({} {}) — {}",
-                item.id, item.project_icon, item.project_name, item.text
-            ));
-        }
-    }
-
     if !snap.recent_done.is_empty() {
         lines.push(String::new());
         lines.push(format!("## ✓ Recently Done ({})", snap.recent_done.len()));
@@ -411,38 +371,19 @@ pub fn format_todos_markdown(snap: &CockpitTodosSnapshot) -> String {
     lines.join("\n")
 }
 
-fn find_sidetrack_source<'a>(
-    active_sources: &'a [ActiveSidetrackSource],
-    needle: &str,
-) -> Option<&'a ActiveSidetrackSource> {
-    let n = needle.trim();
-    if n.is_empty() {
-        return None;
-    }
-    let low = n.to_ascii_lowercase();
-    active_sources.iter().find(|s| {
-        s.project_id.eq_ignore_ascii_case(n) || s.project_name.to_ascii_lowercase() == low
-    }).or_else(|| {
-        active_sources
-            .iter()
-            .find(|s| s.project_name.to_ascii_lowercase().contains(&low))
-    })
-}
-
 fn resolve_item_id_by_match_text(
     todos_path: Option<&Path>,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
     match_text: &str,
 ) -> Option<String> {
     let needle = match_text.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return None;
     }
-    let snap = load_todos_snapshot(todos_path, active_sources, None);
+    let snap = load_todos_snapshot_with_cap(todos_path, project_metas, None, TODO_ACTIVE_CAP);
     snap.top_focus
         .iter()
         .chain(snap.queue.iter())
-        .chain(snap.sidetracks.iter())
         .chain(snap.recent_done.iter())
         .find(|item| item.text.to_ascii_lowercase().contains(&needle))
         .map(|item| item.id.clone())
@@ -452,22 +393,22 @@ fn resolve_item_id_by_match_text(
 #[cfg(test)]
 pub fn mutate_todos(
     todos_path: Option<&Path>,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
     req: &TodosMutateRequest,
 ) -> Result<CockpitTodosSnapshot, String> {
-    mutate_todos_with_cap(todos_path, active_sources, req, TODO_ACTIVE_CAP)
+    mutate_todos_with_cap(todos_path, project_metas, req, TODO_ACTIVE_CAP)
 }
 
 pub fn mutate_todos_with_cap(
     todos_path: Option<&Path>,
-    active_sources: &[ActiveSidetrackSource],
+    project_metas: &[ProjectSpineMeta],
     req: &TodosMutateRequest,
     todo_cap: usize,
 ) -> Result<CockpitTodosSnapshot, String> {
     let cap = todo_cap.clamp(5, 200);
     let op = req.op.trim();
     if op.is_empty() || op == "read" || op == "list" {
-        return Ok(load_todos_snapshot_with_cap(todos_path, active_sources, None, cap));
+        return Ok(load_todos_snapshot_with_cap(todos_path, project_metas, None, cap));
     }
 
     match op {
@@ -494,24 +435,6 @@ pub fn mutate_todos_with_cap(
                         *entry = format!("{prefix} {entry}");
                     }
                 }
-            }
-
-            if !req.target_project_id.trim().is_empty()
-                && let Some(src) = find_sidetrack_source(active_sources, &req.target_project_id)
-            {
-                for clean in &raw_entries {
-                    append_sidetrack_bullet(&src.sidetracks_path, &src.project_name, clean)?;
-                }
-                return Ok(load_todos_snapshot_with_cap(
-                    todos_path,
-                    active_sources,
-                    Some(format!(
-                        "Parked {} spark(s) in {} SIDETRACKS.md",
-                        raw_entries.len(),
-                        src.project_name
-                    )),
-                    cap,
-                ));
             }
 
             let tp = todos_path.ok_or_else(|| {
@@ -545,7 +468,7 @@ pub fn mutate_todos_with_cap(
                 format!("Added {added_count} items to Todo Checklist")
             };
             write_atomic(tp, &render_todos_doc(&doc))?;
-            Ok(load_todos_snapshot_with_cap(todos_path, active_sources, Some(note), cap))
+            Ok(load_todos_snapshot_with_cap(todos_path, project_metas, Some(note), cap))
         }
         "clear_done" => {
             let tp = todos_path.ok_or_else(|| "TODOS.md path is not configured".to_string())?;
@@ -555,7 +478,7 @@ pub fn mutate_todos_with_cap(
             write_atomic(tp, &render_todos_doc(&doc))?;
             Ok(load_todos_snapshot_with_cap(
                 todos_path,
-                active_sources,
+                project_metas,
                 Some(format!("Cleared {cleared} completed item(s)")),
                 cap,
             ))
@@ -564,81 +487,13 @@ pub fn mutate_todos_with_cap(
             let resolved_id = if !req.item_id.trim().is_empty() {
                 req.item_id.trim().to_string()
             } else if let Some(found) =
-                resolve_item_id_by_match_text(todos_path, active_sources, &req.match_text)
+                resolve_item_id_by_match_text(todos_path, project_metas, &req.match_text)
             {
                 found
             } else {
                 return Err("Provide a valid item_id or match_text matching a current todo item.".to_string());
             };
             let id = resolved_id.as_str();
-
-            if let Some(rest) = id.strip_prefix("side::") {
-                let (pid, idx_str) = rest
-                    .rsplit_once("::")
-                    .ok_or_else(|| format!("Invalid sidetrack item_id '{id}'"))?;
-                let line_idx: usize = idx_str
-                    .parse()
-                    .map_err(|_| format!("Invalid sidetrack line index '{id}'"))?;
-                let src = active_sources
-                    .iter()
-                    .find(|s| s.project_id == pid)
-                    .ok_or_else(|| format!("Active project '{pid}' not found"))?;
-
-                if op == "uncheck" {
-                    return Ok(load_todos_snapshot(
-                        todos_path,
-                        active_sources,
-                        Some("Sidetrack item is already unchecked".to_string()),
-                    ));
-                }
-                if op == "edit" {
-                    let clean = req.text.trim().replace(['\r', '\n'], " ");
-                    if clean.is_empty() {
-                        return Err("Updated todo text cannot be empty".to_string());
-                    }
-                    edit_sidetrack_line(&src.sidetracks_path, line_idx, &clean)?;
-                    return Ok(load_todos_snapshot(
-                        todos_path,
-                        active_sources,
-                        Some(format!("Updated {} sidetrack", src.project_name)),
-                    ));
-                }
-
-                let side_op = if op == "check" { "toggle_done" } else { op };
-                let extracted = mutate_sidetrack_line(&src.sidetracks_path, line_idx, side_op)?;
-                if let Some(extracted_text) = extracted
-                    && let Some(tp) = todos_path
-                {
-                    let tagged = if extracted_text.starts_with('[') || extracted_text.starts_with("**[") {
-                        extracted_text
-                    } else {
-                        format!("[{}] {extracted_text}", src.project_name)
-                    };
-                    if side_op == "promote_top" {
-                        let mut doc = parse_todos_file(tp);
-                        if doc.top_items.len() >= TOP_FOCUS_CAP {
-                            let demoted = doc.top_items.pop().unwrap_or_default();
-                            if !demoted.is_empty() {
-                                doc.queue_items.insert(0, demoted);
-                            }
-                        }
-                        doc.top_items.insert(0, tagged);
-                        write_atomic(tp, &render_todos_doc(&doc))?;
-                    } else if side_op == "toggle_done" {
-                        // Reflect checked-off sidetrack in Recently Done so the checkbox state is visible & undoable!
-                        let mut doc = parse_todos_file(tp);
-                        doc.done_items.insert(0, tagged);
-                        doc.done_items.truncate(MAX_RECENT_DONE);
-                        write_atomic(tp, &render_todos_doc(&doc))?;
-                    }
-                }
-                let msg = match op {
-                    "check" | "toggle_done" => format!("Checked off {} sidetrack", src.project_name),
-                    "promote_top" => format!("Promoted {} sidetrack to Top 3 Focus", src.project_name),
-                    _ => format!("Dropped {} sidetrack", src.project_name),
-                };
-                return Ok(load_todos_snapshot(todos_path, active_sources, Some(msg)));
-            }
 
             let tp = todos_path.ok_or_else(|| "TODOS.md path is not configured".to_string())?;
             let mut doc = parse_todos_file(tp);
@@ -741,7 +596,7 @@ pub fn mutate_todos_with_cap(
             write_atomic(tp, &render_todos_doc(&doc))?;
             Ok(load_todos_snapshot_with_cap(
                 todos_path,
-                active_sources,
+                project_metas,
                 Some(notice.to_string()),
                 cap,
             ))
@@ -750,88 +605,54 @@ pub fn mutate_todos_with_cap(
     }
 }
 
-fn append_sidetrack_bullet(path: &Path, proj_name: &str, text: &str) -> Result<(), String> {
-    let existing = fs::read_to_string(path).unwrap_or_else(|_| {
-        format!("# 🧭 {proj_name} — Parked Sidetracks & Sparks\n\n## 💡 Parked Sparks\n")
-    });
-    let sep = if existing.ends_with('\n') { "" } else { "\n" };
-    let next = format!("{existing}{sep}- [ ] {text}\n");
-    write_atomic(path, &next)
-}
-
-fn edit_sidetrack_line(path: &Path, line_idx: usize, new_text: &str) -> Result<(), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
-    if line_idx >= lines.len() {
-        return Err("Sidetrack line index out of range".to_string());
-    }
-    if parse_checkbox_line(&lines[line_idx]).is_none() {
-        return Err("Target sidetrack line is no longer a checkbox".to_string());
-    }
-    lines[line_idx] = format!("- [ ] {new_text}");
-    let mut out = lines.join("\n");
-    out.push('\n');
-    write_atomic(path, &out)
-}
-
-fn mutate_sidetrack_line(path: &Path, line_idx: usize, op: &str) -> Result<Option<String>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
-    if line_idx >= lines.len() {
-        return Err("Sidetrack line index out of range".to_string());
-    }
-    let Some((_, item_text)) = parse_checkbox_line(&lines[line_idx]) else {
-        return Err("Target sidetrack line is no longer a checkbox".to_string());
-    };
-    if matches!(op, "drop" | "promote_top" | "toggle_done") {
-        lines.remove(line_idx);
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    write_atomic(path, &out)?;
-    Ok(Some(item_text))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn enforces_20_item_cap_top_3_focus_batch_check_edit_and_sidetrack_done_reflection() {
+    fn enforces_20_item_cap_top_3_focus_tag_colors_check_uncheck_and_edit() {
         let dir = std::env::temp_dir().join(format!("cb_todos_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let todos_file = dir.join("TODOS.md");
-        let side_file = dir.join("SIDETRACKS.md");
-        fs::write(&side_file, "# Sparks\n- [ ] Test FPGA LUT6 packing\n").unwrap();
-        let sources = vec![ActiveSidetrackSource {
+        let metas = vec![ProjectSpineMeta {
             project_id: "proj-1".into(),
             project_name: "VectorCore".into(),
             color_icon: "🟠".into(),
             spine_hex: "#f97316".into(),
-            sidetracks_path: side_file,
         }];
         for i in 0..20 {
-            let req = TodosMutateRequest { op: "add".into(), text: format!("Task #{i}"), top_focus: i < 2, ..Default::default() };
-            mutate_todos(Some(&todos_file), &sources, &req).expect("add under 20 cap");
+            let req = TodosMutateRequest {
+                op: "add".into(),
+                text: format!("Task #{i}"),
+                top_focus: i < 2,
+                ..Default::default()
+            };
+            mutate_todos(Some(&todos_file), &metas, &req).expect("add under 20 cap");
         }
         let over = TodosMutateRequest { op: "add".into(), text: "Overflow #21".into(), ..Default::default() };
-        assert!(mutate_todos(Some(&todos_file), &sources, &over).is_err());
+        assert!(mutate_todos(Some(&todos_file), &metas, &over).is_err());
 
         let chk = TodosMutateRequest { op: "check".into(), match_text: "Task #0".into(), ..Default::default() };
-        let after_chk = mutate_todos(Some(&todos_file), &sources, &chk).unwrap();
+        let after_chk = mutate_todos(Some(&todos_file), &metas, &chk).unwrap();
         assert_eq!((after_chk.active_count, after_chk.recent_done.len()), (19, 1));
 
-        let edt = TodosMutateRequest { op: "edit".into(), item_id: "todos::top::0".into(), text: "[SpecGraph] Refined Top Task #1".into(), ..Default::default() };
-        let after_edit = mutate_todos(Some(&todos_file), &sources, &edt).unwrap();
-        assert_ne!(after_edit.top_focus[0].project_icon, "");
+        let edt = TodosMutateRequest {
+            op: "edit".into(),
+            item_id: "todos::top::0".into(),
+            text: "[VectorCore] Refined Top Task #1".into(),
+            ..Default::default()
+        };
+        let after_edit = mutate_todos(Some(&todos_file), &metas, &edt).unwrap();
+        assert_eq!(after_edit.top_focus[0].project_name, "VectorCore");
+        assert_eq!(after_edit.top_focus[0].spine_hex, "#f97316");
 
-        let side_chk = TodosMutateRequest { op: "check".into(), item_id: after_edit.sidetracks[0].id.clone(), ..Default::default() };
-        let after_side = mutate_todos(Some(&todos_file), &sources, &side_chk).unwrap();
-        assert!(after_side.sidetracks.is_empty() && after_side.recent_done[0].text.contains("VectorCore"));
-        assert!(format_todos_markdown(&after_side).contains("- [x]"));
+        let unchk = TodosMutateRequest { op: "uncheck".into(), item_id: "todos::done::0".into(), ..Default::default() };
+        let after_unchk = mutate_todos(Some(&todos_file), &metas, &unchk).unwrap();
+        assert_eq!((after_unchk.active_count, after_unchk.recent_done.len()), (20, 0));
+        let md = format_todos_markdown(&after_edit);
+        assert!(md.contains("- [x]"));
+        assert!(!md.contains("Project Sidetracks"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

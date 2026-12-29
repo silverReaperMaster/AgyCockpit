@@ -46,10 +46,9 @@ const state = {
   tab: RAW_VIEW_MODE === 'projects' ? 'projects' : RAW_VIEW_MODE === 'todos' ? 'todos' : 'radar',
   projFilter: 'active',
   searchQuery: '',
-  todoFilter: 'all', // 'all' | 'top' | 'queue' | 'sidetracks' | 'done'
+  todoFilter: 'all', // 'all' | 'top' | 'queue' | 'done'
   todoProjFilter: '',
   todoTopCheck: false,
-  todoTargetProj: '',
   todoTagProj: '',
   todoDraft: '',
   editingTodoId: null,
@@ -1041,7 +1040,6 @@ function render() {
       op: 'add',
       text: item.text,
       top_focus: Boolean(item.top_focus),
-      target_project_id: item.target_project_id || '',
     }, '__undo_drop__');
   });
   document.getElementById('btnToggleSettings')?.addEventListener('click', () => {
@@ -1277,7 +1275,7 @@ app.ontoolinput = ({ arguments: args }) => {
       state.searchQuery = args.search_query;
     }
   } else if (state.viewMode === 'todos') {
-    if (args?.filter && ['all', 'top', 'queue', 'sidetracks', 'done'].includes(args.filter)) {
+    if (args?.filter && ['all', 'top', 'queue', 'done'].includes(args.filter)) {
       state.todoFilter = args.filter;
     }
     if (typeof args?.project === 'string') {

@@ -24,7 +24,6 @@ pub enum TodoDrawerFilter {
     All,
     Top,
     Queue,
-    Sparks,
     Done,
 }
 
@@ -132,12 +131,10 @@ pub fn collect_filtered_todos(
         TodoDrawerFilter::All => {
             out.extend(todos.top_focus.iter());
             out.extend(todos.queue.iter());
-            out.extend(todos.sidetracks.iter());
             out.extend(todos.recent_done.iter().take(4));
         }
         TodoDrawerFilter::Top => out.extend(todos.top_focus.iter()),
         TodoDrawerFilter::Queue => out.extend(todos.queue.iter()),
-        TodoDrawerFilter::Sparks => out.extend(todos.sidetracks.iter()),
         TodoDrawerFilter::Done => out.extend(todos.recent_done.iter()),
     }
     out
@@ -176,8 +173,8 @@ pub fn paint_todo_drawer(
     let scroll = drawer.scroll.min(max_scroll);
 
     // Filter tabs strip
-    let active_open_total = todos.top_focus.len() + todos.queue.len() + todos.sidetracks.len();
-    let tabs: [(TodoDrawerFilter, String, i32); 5] = [
+    let active_open_total = todos.top_focus.len() + todos.queue.len();
+    let tabs: [(TodoDrawerFilter, String, i32); 4] = [
         (TodoDrawerFilter::All, format!("All ({active_open_total})"), 74),
         (
             TodoDrawerFilter::Top,
@@ -188,11 +185,6 @@ pub fn paint_todo_drawer(
             TodoDrawerFilter::Queue,
             format!("📋 Queue ({})", todos.queue.len()),
             94,
-        ),
-        (
-            TodoDrawerFilter::Sparks,
-            format!("🧭 Sparks ({})", todos.sidetracks.len()),
-            98,
         ),
         (
             TodoDrawerFilter::Done,
@@ -373,10 +365,9 @@ pub fn paint_todo_drawer(
 
         // Clean row text & clipboard payload (strips markdown URLs/bold, keeps [Project] prefix)
         let clean = clean_hud_todo_text(&item.text);
-        let show_proj = item.source_kind == "sidetrack"
-            || (!item.project_name.is_empty()
-                && item.project_name != "Personal Queue"
-                && !clean.starts_with(&format!("[{}]", item.project_name)));
+        let show_proj = !item.project_name.is_empty()
+            && item.project_name != "Personal Queue"
+            && !clean.starts_with(&format!("[{}]", item.project_name));
         let copy_payload = if show_proj {
             format!("[{}] {clean}", item.project_name)
         } else {

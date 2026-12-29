@@ -90,7 +90,7 @@ pub fn list_mcp_resources(port: u16) -> Value {
             {
                 "uri": TODOS_APP_URI,
                 "name": "Todos Checklist",
-                "description": "Dedicated interactive Todo Checklist App (Left Sidebar global + Side Pane aux_pane + inline chat): Top 3 Focus, Active Queue, Project Sidetracks, and Recently Done synced <2ms with MCP chats and Desktop HUD.",
+                "description": "Dedicated interactive Todo Checklist App (Left Sidebar global + Side Pane aux_pane + inline chat): Top 3 Focus, Active Queue, and Recently Done backed by the single local TODOS.md, synced <2ms with MCP chats and Desktop HUD.",
                 "mimeType": "text/html;profile=mcp-app",
                 "_meta": meta
             }
@@ -173,13 +173,13 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
         json!({
             "name": "open_todos",
             "title": "Todos",
-            "description": "Open the interactive Todo Checklist App (same as Projects: accessible full-page in the Left Sidebar, in the Side Pane, or driven from chat) and read the current <20-cap Top 3 Focus, Active Queue, Project Sidetracks, and Recently Done checklist.",
+            "description": "Open the interactive Todo Checklist App (same as Projects: accessible full-page in the Left Sidebar, in the Side Pane, or driven from chat) and read the current <20-cap Top 3 Focus, Active Queue, and Recently Done checklist from TODOS.md.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filter": {
                         "type": "string",
-                        "enum": ["all", "top", "queue", "sidetracks", "done"],
+                        "enum": ["all", "top", "queue", "done"],
                         "description": "Optional initial checklist filter bucket."
                     },
                     "project": {
@@ -198,7 +198,7 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
         json!({
             "name": "manage_todos",
             "title": "Read & Control Todo Checklist",
-            "description": "Read and control the live Todo Checklist from any Antigravity chat (<2ms atomic sync across TODOS.md, Active SIDETRACKS.md, the Todos MCP App, and the Monitor-2 HUD Todo Drawer). Use op='read' to inspect items & IDs, op='add' (text or items=[...]) to add tasks, op='check' / 'uncheck' / 'toggle_done' (by item_id or match_text) to tick checkboxes, op='edit' to update wording, op='promote_top' for Top 3 Focus, or op='drop' / 'clear_done'.",
+            "description": "Read and control the live Todo Checklist from any Antigravity chat (<2ms atomic sync across the single local TODOS.md, the Todos MCP App, and the Monitor-2 HUD Todo Drawer). Use op='read' to inspect items & IDs, op='add' (text or items=[...]) to add tasks, op='check' / 'uncheck' / 'toggle_done' (by item_id or match_text) to tick checkboxes, op='edit' to update wording, op='promote_top' for Top 3 Focus, or op='drop' / 'clear_done'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -218,7 +218,7 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
                     },
                     "item_id": {
                         "type": "string",
-                        "description": "Exact item ID from read output (e.g. 'todos::top::0', 'todos::queue::1', 'todos::done::0', or 'side::<proj>::<line>')."
+                        "description": "Exact item ID from read output (e.g. 'todos::top::0', 'todos::queue::1', or 'todos::done::0')."
                     },
                     "match_text": {
                         "type": "string",
@@ -231,10 +231,6 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
                     "project": {
                         "type": "string",
                         "description": "Optional project tag for 'add' in TODOS.md (e.g. 'VectorCore', 'SpecGraph', 'Frontend') to attach project color spine."
-                    },
-                    "target_project_id": {
-                        "type": "string",
-                        "description": "Optional Active project ID or name to park 'add' items into that project's <workspace>/SIDETRACKS.md instead of TODOS.md."
                     }
                 }
             },
@@ -431,7 +427,7 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
         json!({
             "name": "cockpit_todos",
             "title": "Mutate Cockpit Todos",
-            "description": "App-only <20-cap TODOS.md and Active SIDETRACKS.md mutation.",
+            "description": "App-only <20-cap TODOS.md mutation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -441,8 +437,7 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
                     "item_id": { "type": "string" },
                     "match_text": { "type": "string" },
                     "top_focus": { "type": "boolean" },
-                    "project": { "type": "string" },
-                    "target_project_id": { "type": "string" }
+                    "project": { "type": "string" }
                 },
                 "required": ["op"]
             },

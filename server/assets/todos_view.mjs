@@ -51,7 +51,6 @@ export function renderTodosTopBar(snap, state, serverPort = 4320) {
   const topCap = td.top_cap || 3;
   const actCnt = td.active_count || 0;
   const actCap = td.cap || 20;
-  const sideCnt = td.sidetracks?.length || 0;
   const doneCnt = td.recent_done?.length || 0;
   const hudOn = Boolean(focus.hud_enabled);
 
@@ -66,7 +65,6 @@ export function renderTodosTopBar(snap, state, serverPort = 4320) {
               <span class="muted-xs mono">:${serverPort}</span>
               <span class="pill ${topCnt > 0 ? 'pill-warn' : 'pill-muted'}">🔥 ${topCnt}/${topCap} Top Focus</span>
               <span class="pill pill-info">📋 ${actCnt}/${actCap} Active</span>
-              ${sideCnt > 0 ? `<span class="pill pill-muted">🧭 ${sideCnt} Project Sparks</span>` : ''}
               ${doneCnt > 0 ? `<span class="pill pill-ok">✓ ${doneCnt} Done</span>` : ''}
             </div>
             ${
@@ -115,9 +113,7 @@ function renderChecklistRow(item, state) {
     `;
   }
 
-  const showProjBadge =
-    item.source_kind === 'sidetrack' ||
-    (item.project_name && item.project_name !== 'Personal Queue');
+  const showProjBadge = Boolean(item.project_name && item.project_name !== 'Personal Queue');
 
   return `
     <div class="todo-card-row ${item.done ? 'todo-row-checked' : ''}" style="border-left: 3px solid ${esc(item.spine_hex)};">
@@ -143,7 +139,7 @@ function renderChecklistRow(item, state) {
         <div class="todo-submeta">
           ${
             showProjBadge
-              ? `<span class="todo-proj-tag">${esc(item.project_icon)} ${esc(item.project_name)}${item.source_kind === 'sidetrack' ? ' · SIDETRACKS.md' : ''}</span>`
+              ? `<span class="todo-proj-tag">${esc(item.project_icon)} ${esc(item.project_name)}</span>`
               : `<span class="todo-proj-tag">🎯 TODOS.md</span>`
           }
           <span class="mono muted-xs">${esc(item.id)}</span>
@@ -165,7 +161,7 @@ function renderChecklistRow(item, state) {
               ? `<button class="btn btn-xs btn-ghost" data-copy-task="${esc(item.text)}" data-copy-task-id="${esc(item.id)}" title="Copy task prompt for any Antigravity chat">📋</button>`
               : ''
         }
-        <button class="btn btn-xs btn-ghost" data-todo-op="drop" data-todo-id="${esc(item.id)}" data-todo-drop-text="${esc(item.text)}" data-todo-drop-top="${item.top_focus ? '1' : '0'}" data-todo-drop-proj="${item.source_kind === 'sidetrack' ? esc(item.project_id) : ''}" ${dis} title="Drop item (undoable from toast)">✕</button>
+        <button class="btn btn-xs btn-ghost" data-todo-op="drop" data-todo-id="${esc(item.id)}" data-todo-drop-text="${esc(item.text)}" data-todo-drop-top="${item.top_focus ? '1' : '0'}" ${dis} title="Drop item (undoable from toast)">✕</button>
       </div>
     </div>
   `;
@@ -175,7 +171,6 @@ export function renderTodosWorkspace(snap, state) {
   const td = snap?.todos || {};
   const topList = td.top_focus || [];
   const queueList = td.queue || [];
-  const sideList = td.sidetracks || [];
   const doneList = td.recent_done || [];
   const activeProjs = (snap?.projects || []).filter((p) => p.lifecycle === 'active' && p.workspace_path);
   const pct = Math.min(100, Math.round(((td.active_count || 0) / (td.cap || 20)) * 100));
@@ -186,11 +181,10 @@ export function renderTodosWorkspace(snap, state) {
 
   const fTop = topList.filter(matchProj);
   const fQueue = queueList.filter(matchProj);
-  const fSide = sideList.filter(matchProj);
   const fDone = doneList.filter(matchProj);
 
   const projMap = new Map();
-  [...topList, ...queueList, ...sideList, ...doneList].forEach((it) => {
+  [...topList, ...queueList, ...doneList].forEach((it) => {
     const key = (it.project_name || '').trim();
     if (key && key !== 'Personal Queue' && !projMap.has(key.toLowerCase())) {
       projMap.set(key.toLowerCase(), { name: key, icon: it.project_icon || '▫️' });
@@ -201,7 +195,6 @@ export function renderTodosWorkspace(snap, state) {
   const bucket = state.todoFilter || 'all';
   const showTop = bucket === 'all' || bucket === 'top';
   const showQueue = bucket === 'all' || bucket === 'queue';
-  const showSide = bucket === 'all' || bucket === 'sidetracks';
   const showDone = bucket === 'done' || (bucket === 'all' && fDone.length > 0);
 
   return `
@@ -213,45 +206,30 @@ export function renderTodosWorkspace(snap, state) {
       <div class="meter-track"><div class="meter-fill ${pct >= 95 ? 'meter-warn' : ''}" style="width: ${pct}%;"></div></div>
 
       <div class="row-gap">
-        <input id="inpTodoAdd" class="inp flex-1" placeholder="➕ Add a todo task or spark (press Enter)…" value="${esc(state.todoDraft)}" />
+        <input id="inpTodoAdd" class="inp flex-1" placeholder="➕ Add a todo task (press Enter)…" value="${esc(state.todoDraft)}" />
         <button id="btnTodoTopToggle" class="btn ${state.todoTopCheck ? 'btn-pin-active' : 'btn-ghost'}" title="Add directly into 🔥 Top 3 Focus">🔥 Top 3</button>
         <button id="btnTodoAdd" class="btn btn-primary">Add Task</button>
       </div>
 
-      <div class="row-between">
-        <div class="row-gap">
-          <span class="muted-xs">Destination:</span>
-          <button class="btn btn-xs ${state.todoTargetProj === '' && !state.todoTagProj ? 'btn-primary' : 'btn-ghost'}" data-target-proj="" data-tag-proj="">🎯 TODOS.md</button>
-          ${activeProjs.slice(0, 6).map((p) => {
-            const isTag = state.todoTagProj === p.name && state.todoTargetProj === '';
-            return `
-              <button class="btn btn-xs ${isTag ? 'btn-primary' : 'btn-ghost'}" data-target-proj="" data-tag-proj="${esc(p.name)}" title="Add to TODOS.md tagged [${esc(p.name)}]">
-                ${esc(p.color_icon)} ${esc(p.name.slice(0, 14))}
-              </button>
-            `;
-          }).join('')}
-        </div>
-        ${
-          activeProjs.length > 0
-            ? `<div class="row-gap">
-                 <span class="muted-xs">Park Spark:</span>
-                 ${activeProjs.slice(0, 4).map((p) => `
-                   <button class="btn btn-xs ${state.todoTargetProj === p.agy_project_id ? 'btn-pin-active' : 'btn-ghost'}" data-target-proj="${esc(p.agy_project_id)}" data-tag-proj="" title="Park into ${esc(p.name)}/SIDETRACKS.md">
-                     🧭 ${esc(p.color_icon)}
-                   </button>
-                 `).join('')}
-               </div>`
-            : ''
-        }
+      <div class="row-gap">
+        <span class="muted-xs">Project tag:</span>
+        <button class="btn btn-xs ${!state.todoTagProj ? 'btn-primary' : 'btn-ghost'}" data-tag-proj="">🎯 None</button>
+        ${activeProjs.slice(0, 6).map((p) => {
+          const isTag = state.todoTagProj === p.name;
+          return `
+            <button class="btn btn-xs ${isTag ? 'btn-primary' : 'btn-ghost'}" data-tag-proj="${esc(p.name)}" title="Add to TODOS.md tagged [${esc(p.name)}]">
+              ${esc(p.color_icon)} ${esc(p.name.slice(0, 14))}
+            </button>
+          `;
+        }).join('')}
       </div>
     </div>
 
     <div class="row-between">
       <div class="segmented">
-        <button class="seg-btn ${bucket === 'all' ? 'seg-active' : ''}" data-todo-filter="all">All (${fTop.length + fQueue.length + fSide.length})</button>
+        <button class="seg-btn ${bucket === 'all' ? 'seg-active' : ''}" data-todo-filter="all">All (${fTop.length + fQueue.length})</button>
         <button class="seg-btn ${bucket === 'top' ? 'seg-active' : ''}" data-todo-filter="top">🔥 Top 3 (${fTop.length}/3)</button>
         <button class="seg-btn ${bucket === 'queue' ? 'seg-active' : ''}" data-todo-filter="queue">📋 Queue (${fQueue.length})</button>
-        <button class="seg-btn ${bucket === 'sidetracks' ? 'seg-active' : ''}" data-todo-filter="sidetracks">🧭 Sidetracks (${fSide.length})</button>
         <button class="seg-btn ${bucket === 'done' ? 'seg-active' : ''}" data-todo-filter="done">✓ Done (${fDone.length})</button>
       </div>
       <div class="row-gap">
@@ -304,20 +282,6 @@ export function renderTodosWorkspace(snap, state) {
     }
 
     ${
-      showSide
-        ? `<section class="section">
-             <div class="section-hdr">
-               <span class="section-label">🧭 Active Project Sidetracks (${fSide.length})</span>
-               <span class="muted-xs">Checking off moves to Recently Done &amp; cleans SIDETRACKS.md</span>
-             </div>
-             <div class="card checklist-group">
-               ${fSide.length ? fSide.map((it) => renderChecklistRow(it, state)).join('') : `<div class="muted-xs empty-line">Zero unchecked bullets across Active projects' SIDETRACKS.md.</div>`}
-             </div>
-           </section>`
-        : ''
-    }
-
-    ${
       showDone
         ? `<section class="section">
              <div class="section-hdr">
@@ -346,8 +310,7 @@ export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, 
         op: 'add',
         text: txt,
         top_focus: state.todoTopCheck,
-        project: state.todoTargetProj ? '' : (state.todoTagProj || ''),
-        target_project_id: state.todoTargetProj || '',
+        project: state.todoTagProj || '',
       },
       '__todo_add__'
     );
@@ -359,10 +322,10 @@ export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, 
     render();
   });
 
-  root.querySelectorAll('[data-target-proj]').forEach((b) => {
+  root.querySelectorAll('[data-tag-proj]').forEach((b) => {
     b.addEventListener('click', () => {
-      state.todoTargetProj = b.getAttribute('data-target-proj') || '';
-      state.todoTagProj = b.getAttribute('data-tag-proj') || '';
+      const next = b.getAttribute('data-tag-proj') || '';
+      state.todoTagProj = next && state.todoTagProj === next ? '' : next;
       render();
     });
   });
@@ -405,9 +368,8 @@ export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, 
       if (op === 'drop') {
         const dropText = b.getAttribute('data-todo-drop-text') || '';
         const dropTop = b.getAttribute('data-todo-drop-top') === '1';
-        const dropProj = b.getAttribute('data-todo-drop-proj') || '';
         if (dropText) {
-          state.undoDropItem = { text: dropText, top_focus: dropTop, target_project_id: dropProj };
+          state.undoDropItem = { text: dropText, top_focus: dropTop };
         }
       }
       callCockpit('cockpit_todos', { op, item_id: id }, id);

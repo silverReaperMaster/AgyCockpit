@@ -23,7 +23,7 @@ use crate::agy_radar_parse::{
     parse_title_parts, read_transcript_tail_signal, status_badge_for, summaries_db_path,
 };
 use crate::agy_todos::{
-    ActiveSidetrackSource, CockpitTodosSnapshot, load_todos_snapshot_with_cap,
+    CockpitTodosSnapshot, ProjectSpineMeta, load_todos_snapshot_with_cap,
 };
 use crate::agy_token_burn::{TokenBurnSnapshot, is_ls_child_conversation, load_summary_meta_map};
 use crate::store::CockpitStore;
@@ -46,7 +46,6 @@ pub struct CatalogProjectCard {
     pub latest_conversation_id: String,
     pub latest_title: String,
     pub last_modified: String,
-    pub has_sidetracks: bool,
 }
 
 /// Conversation triage card rendered in Tab 1 (Radar & Asks).
@@ -257,60 +256,20 @@ impl CockpitStore {
         )
     }
 
-    pub(crate) fn collect_active_sidetrack_sources(
+    pub(crate) fn collect_project_spine_metas(
         &self,
         projects: &[CatalogProjectCard],
-    ) -> Vec<ActiveSidetrackSource> {
-        let mut sources = Vec::new();
-        let mut seen = HashSet::new();
-        for p in projects {
-            if p.lifecycle != "active" || p.workspace_path.trim().is_empty() {
-                continue;
-            }
-            let root = PathBuf::from(&p.workspace_path);
-            if !root.is_dir() {
-                continue;
-            }
-            let st_path = root.join("SIDETRACKS.md");
-            if seen.insert(st_path.to_string_lossy().to_ascii_lowercase()) {
-                sources.push(ActiveSidetrackSource {
-                    project_id: p.agy_project_id.clone(),
-                    project_name: p.name.clone(),
-                    color_icon: p.color_icon.clone(),
-                    spine_hex: p.spine_hex.clone(),
-                    sidetracks_path: st_path,
-                });
-            }
-        }
-        sources
-    }
-
-    pub(crate) fn collect_all_workspace_sidetrack_sources(
-        &self,
-        projects: &[CatalogProjectCard],
-    ) -> Vec<ActiveSidetrackSource> {
-        let mut sources = Vec::new();
-        let mut seen = HashSet::new();
-        for p in projects {
-            if p.is_sidecar || p.workspace_path.trim().is_empty() {
-                continue;
-            }
-            let root = PathBuf::from(&p.workspace_path);
-            if !root.is_dir() {
-                continue;
-            }
-            let st_path = root.join("SIDETRACKS.md");
-            if seen.insert(st_path.to_string_lossy().to_ascii_lowercase()) {
-                sources.push(ActiveSidetrackSource {
-                    project_id: p.agy_project_id.clone(),
-                    project_name: p.name.clone(),
-                    color_icon: p.color_icon.clone(),
-                    spine_hex: p.spine_hex.clone(),
-                    sidetracks_path: st_path,
-                });
-            }
-        }
-        sources
+    ) -> Vec<ProjectSpineMeta> {
+        projects
+            .iter()
+            .filter(|p| !p.is_sidecar)
+            .map(|p| ProjectSpineMeta {
+                project_id: p.agy_project_id.clone(),
+                project_name: p.name.clone(),
+                color_icon: p.color_icon.clone(),
+                spine_hex: p.spine_hex.clone(),
+            })
+            .collect()
     }
 
     /// Builds the complete 3-Tab Cockpit snapshot (Radar & Asks + `< 20` Todos + All 35 Projects + optional `< 15 ms` search).
@@ -466,7 +425,6 @@ impl CockpitStore {
                 _ if vis > 0 => "active",
                 _ => "parked",
             };
-            let has_sidetracks = !ws_path.is_empty() && Path::new(&ws_path).join("SIDETRACKS.md").is_file();
             projects.push(CatalogProjectCard {
                 agy_project_id: pid.clone(), name, color_icon, spine_hex, workspace_path: ws_path,
                 is_sidecar: *is_sidecar, lifecycle: effective.to_string(), explicit_lifecycle,
@@ -474,7 +432,7 @@ impl CockpitStore {
                 running_chats: running_by_proj.get(pid).copied().unwrap_or(0),
                 waiting_chats: waiting_by_proj.get(pid).copied().unwrap_or(0),
                 latest_conversation_id: agg.latest_id, latest_title: agg.latest_title,
-                last_modified: agg.last_modified, has_sidetracks,
+                last_modified: agg.last_modified,
             });
         }
 
@@ -490,11 +448,11 @@ impl CockpitStore {
         let parked_projects_count = projects.iter().filter(|p| p.lifecycle == "parked").count();
         let unused_projects_count = projects.iter().filter(|p| p.lifecycle == "unused").count();
 
-        let active_sources = self.collect_active_sidetrack_sources(&projects);
+        let project_metas = self.collect_project_spine_metas(&projects);
         let todos_path = (!focus.todos_path.trim().is_empty()).then(|| PathBuf::from(&focus.todos_path));
         let todos = load_todos_snapshot_with_cap(
             todos_path.as_deref(),
-            &active_sources,
+            &project_metas,
             None,
             focus.todo_cap,
         );
@@ -544,13 +502,11 @@ impl CockpitStore {
             let (name, color_icon, spine_hex, explicit_lifecycle, ov_ws) =
                 Self::decorate_project_meta(pid, disk_name, &overrides);
             let ws_path = if !ov_ws.is_empty() { ov_ws } else { disk_ws.clone() };
-            let has_sidetracks = !ws_path.is_empty() && Path::new(&ws_path).join("SIDETRACKS.md").is_file();
             let effective = match explicit_lifecycle.as_str() {
                 "active" => "active",
                 "parked" => "parked",
                 "unused" => "unused",
                 _ if *is_sidecar => "unused",
-                _ if has_sidetracks => "active",
                 _ => "parked",
             };
             projects.push(CatalogProjectCard {
@@ -562,7 +518,6 @@ impl CockpitStore {
                 is_sidecar: *is_sidecar,
                 lifecycle: effective.to_string(),
                 explicit_lifecycle,
-                has_sidetracks,
                 ..CatalogProjectCard::default()
             });
         }
@@ -576,12 +531,12 @@ impl CockpitStore {
         let active_projects_count = projects.iter().filter(|p| p.lifecycle == "active").count();
         let parked_projects_count = projects.iter().filter(|p| p.lifecycle == "parked").count();
         let unused_projects_count = projects.iter().filter(|p| p.lifecycle == "unused").count();
-        let active_sources = self.collect_active_sidetrack_sources(&projects);
+        let project_metas = self.collect_project_spine_metas(&projects);
         let todos_path =
             (!focus.todos_path.trim().is_empty()).then(|| PathBuf::from(&focus.todos_path));
         let todos = load_todos_snapshot_with_cap(
             todos_path.as_deref(),
-            &active_sources,
+            &project_metas,
             notice.clone(),
             focus.todo_cap,
         );
