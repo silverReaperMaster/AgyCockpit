@@ -581,8 +581,17 @@ fn dispatch_cockpit_tool(
             .map(|val| {
                 let title = val.get("title").and_then(Value::as_str).unwrap_or("");
                 let prev = val.get("prev_title").and_then(Value::as_str).unwrap_or("");
+                let renamed = val
+                    .get("renamed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| crate::agy_radar_parse::topic_changed(prev, title));
+                let msg = if renamed {
+                    format!("RENAMED `{prev}` -> `{title}`")
+                } else {
+                    format!("OK `{title}`")
+                };
                 json!({
-                    "content": [{ "type": "text", "text": format!("RENAMED `{prev}` -> `{title}`") }],
+                    "content": [{ "type": "text", "text": msg }],
                     "structuredContent": val,
                     "isError": false
                 })

@@ -1189,7 +1189,8 @@ impl CockpitStore {
             &json!({ "conversationId": cid, "annotations": ann }),
             1500,
         )?;
-        if old_title != new_title {
+        let renamed = crate::agy_radar_parse::topic_changed(&old_title, &new_title);
+        if renamed {
             self.record_recent_rename(cid, &old_title, &new_title);
         }
         self.emit("cockpit_updated", pid, cid);
@@ -1201,6 +1202,7 @@ impl CockpitStore {
             "status": status_norm,
             "keep": is_keep,
             "archived": archive,
+            "renamed": renamed,
         }))
     }
 }

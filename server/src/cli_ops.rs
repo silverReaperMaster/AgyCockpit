@@ -379,7 +379,15 @@ pub fn run_title_cli(args: &[String], port: u16, db_path: Option<PathBuf>) -> i3
         Ok(val) => {
             let prev = val.get("prev_title").and_then(Value::as_str).unwrap_or("");
             let next = val.get("title").and_then(Value::as_str).unwrap_or("");
-            println!("RENAMED {prev} -> {next}");
+            let renamed = val
+                .get("renamed")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| crate::agy_radar_parse::topic_changed(prev, next));
+            if renamed {
+                println!("RENAMED {prev} -> {next}");
+            } else {
+                println!("OK {next}");
+            }
             0
         }
         Err(e) => {

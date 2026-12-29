@@ -247,6 +247,16 @@ pub fn parse_title_parts(raw_title: &str, tags: &[String]) -> (String, String) {
     )
 }
 
+/// Returns `true` only when the normalized chat topic changed (ignoring project circle,
+/// optional `📌` keep pin, lifecycle status badge `[WORK]`/`[PLAN]`/etc., and extra whitespace).
+pub fn topic_changed(prev_title: &str, new_title: &str) -> bool {
+    let normalize = |raw: &str| -> String {
+        let (_, topic) = parse_title_parts(raw, &[]);
+        topic.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    normalize(prev_title) != normalize(new_title)
+}
+
 fn strip_leading_decorations(s: &str) -> String {
     for (byte_pos, ch) in s.char_indices() {
         if ch.is_alphanumeric() || matches!(ch, '(' | '[' | '"' | '\'' | '`' | '/') {
@@ -565,5 +575,29 @@ mod tests {
             super::parse_title_parts("API Auth Context", &["status:info".to_string()]);
         assert_eq!(tag_code, "INFO");
         assert_eq!(tag_topic, "API Auth Context");
+    }
+
+    #[test]
+    fn topic_changed_ignores_status_pin_and_color_only_updates() {
+        assert!(!super::topic_changed(
+            "🔵 📐[PLAN] Filter Rename Tag Status",
+            "🔵 ⚡[WORK] Filter Rename Tag Status"
+        ));
+        assert!(!super::topic_changed(
+            "🔵 ⚡[WORK] Filter Rename Tag Status",
+            "🔵 📌 ⚡[WORK] Filter Rename Tag Status"
+        ));
+        assert!(!super::topic_changed(
+            "🔵 ⚡[WORK] Filter Rename Tag Status",
+            "🟠 ✓[DONE] Filter  Rename   Tag Status"
+        ));
+        assert!(super::topic_changed(
+            "🔵 📐[PLAN] Filter Rename Tag Status",
+            "🔵 ⚡[WORK] Different Topic"
+        ));
+        assert!(super::topic_changed(
+            "Improving Rename Tag Logic",
+            "🔵 📐[PLAN] Filter Rename Tag Status"
+        ));
     }
 }

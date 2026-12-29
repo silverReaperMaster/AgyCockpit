@@ -615,9 +615,15 @@ impl CockpitStore {
                 let prev = entry
                     .get("prev_title")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                out.insert(conv_id.clone(), prev);
+                    .unwrap_or("");
+                let next = entry
+                    .get("new_title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !next.is_empty() && !crate::agy_radar_parse::topic_changed(prev, next) {
+                    continue;
+                }
+                out.insert(conv_id.clone(), prev.to_string());
             }
         }
         out
