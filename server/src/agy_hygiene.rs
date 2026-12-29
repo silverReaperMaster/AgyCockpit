@@ -18,9 +18,10 @@ use crate::agy_catalog::{CockpitFullSnapshot, RadarThreadCard};
 use crate::agy_cockpit::{AskTriageItem, CockpitProjectOverride, CockpitSeedRequest, now_ms};
 use crate::agy_radar_parse::{
     format_age_label, has_explicit_lifecycle_tag, list_ls_conversations_paged, parse_rfc3339_ms,
-    parse_title_parts, status_badge_for,
+    parse_rfc3339_ns, parse_title_parts, status_badge_for, summaries_db_path,
 };
 use crate::agy_todos::{TodosMutateRequest, mutate_todos_with_cap};
+use crate::agy_token_burn::load_summary_meta_map;
 use crate::antigravity_rpc::call_conversation_service;
 use crate::store::CockpitStore;
 
@@ -82,6 +83,7 @@ pub struct SweepCandidate {
     pub pinned: bool,
     pub starred: bool,
     pub is_keep: bool,
+    pub is_unread: bool,
     pub is_idle: bool,
     pub age_hours: f64,
     pub is_active_project: bool,
@@ -89,13 +91,14 @@ pub struct SweepCandidate {
 }
 
 /// Pure testable decision helper enforcing Stage-2 `status:closed` immediate archive,
-/// Stage-1 `> 5h DONE` auto-sink sweep, and the `1-chat floor` on `Active` projects.
+/// Stage-1 `> 5h DONE` auto-sink sweep, unread safety guard, and the `1-chat floor` on `Active` projects.
 pub fn should_sweep_done_chat(cand: SweepCandidate) -> (bool, bool) {
     let eligible_by_state = cand.is_closed || (cand.is_done && cand.age_hours > AUTO_SINK_DONE_HOURS);
     if !(eligible_by_state
         && !cand.pinned
         && !cand.starred
         && !cand.is_keep
+        && !cand.is_unread
         && cand.is_idle)
     {
         return (false, false);
@@ -345,6 +348,7 @@ impl CockpitStore {
             .ok_or_else(|| "ConversationService is not paired yet".to_string())?;
         let overrides = self.load_cockpit_project_overrides()?;
         let convs = list_ls_conversations_paged(&ls_addr, &csrf, None, false, 5)?;
+        let summaries = load_summary_meta_map(&summaries_db_path());
         let now = now_ms();
 
         let mut visible_per_proj: HashMap<String, usize> = HashMap::new();
@@ -396,11 +400,18 @@ impl CockpitStore {
             let starred = c.pointer("/annotations/starred").and_then(Value::as_bool).unwrap_or(false);
             let is_keep = code == "KEEP" || tags.iter().any(|t| t == "keep");
             let is_idle = c.pointer("/state/runState").and_then(Value::as_str).unwrap_or("RUN_STATE_IDLE") == "RUN_STATE_IDLE";
-            let update_ms = c
-                .pointer("/state/updateTime")
-                .and_then(Value::as_str)
-                .and_then(parse_rfc3339_ms)
-                .unwrap_or(0);
+            let update_str = c.pointer("/state/updateTime").and_then(Value::as_str).unwrap_or("");
+            let update_ms = parse_rfc3339_ms(update_str).unwrap_or(0);
+            let update_ns = parse_rfc3339_ns(update_str);
+            let sm = summaries.get(cid);
+            let ls_raw_status = if is_idle { "CASCADE_RUN_STATUS_IDLE" } else { "CASCADE_RUN_STATUS_RUNNING" };
+            let unread = self.resolve_live_unread(
+                cid,
+                sm.map(|m| m.raw_status.as_str()),
+                sm.and_then(|m| m.last_modified_ns),
+                ls_raw_status,
+                update_ns,
+            );
             let age_hours = if update_ms > 0 && now > update_ms {
                 (now - update_ms) as f64 / 3_600_000.0
             } else {
@@ -418,6 +429,7 @@ impl CockpitStore {
                 pinned,
                 starred,
                 is_keep,
+                is_unread: unread.is_unread,
                 is_idle,
                 age_hours,
                 is_active_project: is_active_proj,
@@ -536,6 +548,7 @@ impl CockpitStore {
                 Self::decorate_project_meta(&pid, disk_name, overrides);
             let badge = status_badge_for(&code).to_string();
             let full_title = format!("{proj_icon} {badge} {topic}");
+            let unread = self.cached_unread_for(cid);
 
             elig_by_proj.entry(pid.clone()).or_default().push(RadarThreadCard {
                 id: cid.to_string(),
@@ -560,6 +573,9 @@ impl CockpitStore {
                 running: false,
                 has_error_tail: false,
                 update_time_ms: update_ms,
+                is_unread: unread.is_unread,
+                marked_as_unread: unread.marked_as_unread,
+                last_user_view_time_ms: unread.last_user_view_time_ms,
             });
         }
 
@@ -889,6 +905,7 @@ impl CockpitStore {
         };
         if let Ok(mut convs) = list_ls_conversations_paged(&ls_addr, &csrf, None, false, 4) {
             let overrides = self.load_cockpit_project_overrides().unwrap_or_default();
+            let summaries = load_summary_meta_map(&summaries_db_path());
             let now = now_ms();
 
             let mut archived_ids: HashSet<String> = HashSet::new();
@@ -954,7 +971,22 @@ impl CockpitStore {
                     let pinned = c.pointer("/annotations/pinned").and_then(Value::as_bool).unwrap_or(false);
                     let starred = c.pointer("/annotations/starred").and_then(Value::as_bool).unwrap_or(false);
                     let is_idle = c.pointer("/state/runState").and_then(Value::as_str).unwrap_or("RUN_STATE_IDLE") == "RUN_STATE_IDLE";
-                    let update_ms = c.pointer("/state/updateTime").and_then(Value::as_str).and_then(parse_rfc3339_ms).unwrap_or(0);
+                    let update_str = c.pointer("/state/updateTime").and_then(Value::as_str).unwrap_or("");
+                    let update_ms = parse_rfc3339_ms(update_str).unwrap_or(0);
+                    let update_ns = parse_rfc3339_ns(update_str);
+                    let cid_opt = c.get("id").and_then(Value::as_str);
+                    let sm = cid_opt.and_then(|id| summaries.get(id));
+                    let ls_raw_status = if is_idle { "CASCADE_RUN_STATUS_IDLE" } else { "CASCADE_RUN_STATUS_RUNNING" };
+                    let is_unread = cid_opt.is_some_and(|id| {
+                        self.resolve_live_unread(
+                            id,
+                            sm.map(|m| m.raw_status.as_str()),
+                            sm.and_then(|m| m.last_modified_ns),
+                            ls_raw_status,
+                            update_ns,
+                        )
+                        .is_unread
+                    });
                     let age_hours = if update_ms > 0 && now > update_ms { (now - update_ms) as f64 / 3_600_000.0 } else { 0.0 };
                     let (do_arc, _) = should_sweep_done_chat(SweepCandidate {
                         is_done,
@@ -962,6 +994,7 @@ impl CockpitStore {
                         pinned,
                         starred,
                         is_keep: code == "KEEP" || tags.iter().any(|t| t == "keep"),
+                        is_unread,
                         is_idle,
                         age_hours,
                         is_active_project: is_active,
@@ -1211,26 +1244,30 @@ mod tests {
     #[test]
     fn active_projects_preserve_one_chat_floor_while_parked_projects_sweep_to_zero() {
         // Active project with 2 stale DONE chats -> archives first, protects last 1!
-        let mk = |pinned, is_closed, age, active, rem| SweepCandidate {
+        let mk = |pinned, is_closed, is_unread, age, active, rem| SweepCandidate {
             is_done: true,
             is_closed,
             pinned,
             starred: false,
             is_keep: false,
+            is_unread,
             is_idle: true,
             age_hours: age,
             is_active_project: active,
             remaining_visible_in_project: rem,
         };
-        assert_eq!(should_sweep_done_chat(mk(false, false, 6.0, true, 2)), (true, false));
-        assert_eq!(should_sweep_done_chat(mk(false, false, 6.0, true, 1)), (false, true));
-        assert_eq!(should_sweep_done_chat(mk(false, false, 6.0, false, 1)), (true, false));
-        assert_eq!(should_sweep_done_chat(mk(true, false, 48.0, false, 3)), (false, false));
-        assert_eq!(should_sweep_done_chat(mk(false, false, 3.0, false, 3)), (false, false));
+        assert_eq!(should_sweep_done_chat(mk(false, false, false, 6.0, true, 2)), (true, false));
+        assert_eq!(should_sweep_done_chat(mk(false, false, false, 6.0, true, 1)), (false, true));
+        assert_eq!(should_sweep_done_chat(mk(false, false, false, 6.0, false, 1)), (true, false));
+        assert_eq!(should_sweep_done_chat(mk(true, false, false, 48.0, false, 3)), (false, false));
+        assert_eq!(should_sweep_done_chat(mk(false, false, false, 3.0, false, 3)), (false, false));
+        // Unread safety guard: never auto-archive a conversation while `is_unread == true`.
+        assert_eq!(should_sweep_done_chat(mk(false, false, true, 12.0, false, 5)), (false, false));
+        assert_eq!(should_sweep_done_chat(mk(false, true, true, 2.0, false, 5)), (false, false));
         // Stage-2 Confirmed Close (`status:closed`) sweeps immediately at 0h unless hitting Active 1-chat floor!
-        assert_eq!(should_sweep_done_chat(mk(false, true, 0.05, true, 2)), (true, false));
-        assert_eq!(should_sweep_done_chat(mk(false, true, 0.05, true, 1)), (false, true));
-        assert_eq!(should_sweep_done_chat(mk(false, true, 0.05, false, 1)), (true, false));
+        assert_eq!(should_sweep_done_chat(mk(false, true, false, 0.05, true, 2)), (true, false));
+        assert_eq!(should_sweep_done_chat(mk(false, true, false, 0.05, true, 1)), (false, true));
+        assert_eq!(should_sweep_done_chat(mk(false, true, false, 0.05, false, 1)), (true, false));
         // 4h Close-Triage candidate floor math
         assert_eq!(max_closable_in_project(3, 2, true), 2);
         assert_eq!(max_closable_in_project(2, 2, true), 1);

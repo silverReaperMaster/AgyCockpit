@@ -94,8 +94,9 @@ pub fn decode_file_uri(uri: &str) -> String {
     s
 }
 
-/// Pure integer RFC3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.sss](Z|±HH:MM)`).
-pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+/// Pure integer RFC3339 / SQLite timestamp parser (`YYYY-MM-DD[T ]HH:MM:SS[.nnnnnnnnn](Z|±HH:MM)`) returning Unix nanoseconds.
+/// Returns `None` for invalid strings or pre-epoch sentinel timestamps (e.g. `0001-01-01 00:00:00+00:00`).
+pub fn parse_rfc3339_ns(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 19 {
         return None;
@@ -108,13 +109,15 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
     let sec: i64 = s.get(17..19)?.parse().ok()?;
 
     let rest = &s[19..];
-    let (frac_ms, tz_part) = if let Some(after_dot) = rest.strip_prefix('.') {
+    let (frac_ns, tz_part) = if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let mut ms = 0i64;
-        for (idx, b) in after_dot[..digits_len].bytes().take(3).enumerate() {
-            ms += ((b - b'0') as i64) * [100, 10, 1][idx];
+        let mut ns = 0i64;
+        let mut weight = 100_000_000i64;
+        for b in after_dot[..digits_len].bytes().take(9) {
+            ns += ((b - b'0') as i64) * weight;
+            weight /= 10;
         }
-        (ms, &after_dot[digits_len..])
+        (ns, &after_dot[digits_len..])
     } else {
         (0, rest)
     };
@@ -140,9 +143,21 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
 
     let utc_secs = days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs;
     if utc_secs < 0 {
-        return Some(0);
+        return None;
     }
-    Some((utc_secs as u64) * 1000 + (frac_ms as u64))
+    utc_secs.checked_mul(1_000_000_000)?.checked_add(frac_ns)
+}
+
+/// Pure integer RFC3339 / SQLite timestamp parser returning Unix milliseconds.
+pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    if raw.trim().len() < 19 {
+        return None;
+    }
+    match parse_rfc3339_ns(raw) {
+        Some(ns) => Some((ns / 1_000_000) as u64),
+        None if raw.trim().starts_with("0001-") => Some(0),
+        None => None,
+    }
 }
 
 pub fn format_age_label(ts_ms: u64, now: u64) -> String {

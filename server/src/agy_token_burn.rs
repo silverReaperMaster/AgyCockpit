@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agy_cockpit::now_ms;
-use crate::agy_radar_parse::{brain_dir_path, parse_rfc3339_ms, summaries_db_path};
+use crate::agy_radar_parse::{
+    brain_dir_path, parse_rfc3339_ms, parse_rfc3339_ns, summaries_db_path,
+};
 
 pub const DEFAULT_CARBON_CHAT_CAP: usize = 2;
 pub const CARBON_ALARM_WINDOW_MINS: u64 = 10;
@@ -129,6 +131,12 @@ pub struct ActiveCarbonChat {
     pub is_bloated: bool,
     #[serde(default)]
     pub is_cold_cache: bool,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub marked_as_unread: bool,
+    #[serde(default)]
+    pub last_user_view_time_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -326,12 +334,15 @@ pub(crate) struct SummaryMeta {
     pub project_id: String,
     pub parent_conversation_id: String,
     pub agent_name: String,
+    pub raw_status: String,
+    pub last_modified_ns: Option<i64>,
+    pub last_modified_ms: Option<i64>,
     pub is_child: bool,
     pub archived: bool,
     pub is_running: bool,
 }
 
-fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
+pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
     let mut map = HashMap::new();
     let Ok(conn) = Connection::open_with_flags(
         db_path,
@@ -341,9 +352,9 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
     };
     let _ = conn.busy_timeout(Duration::from_millis(600));
 
-    let loaded_9 = conn
+    let loaded_10 = conn
         .prepare(
-            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name
+            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time
              FROM conversation_summaries",
         )
         .and_then(|mut stmt| {
@@ -358,11 +369,15 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
                     r.get::<_, i64>(6).unwrap_or(0),
                     r.get::<_, String>(7).unwrap_or_default(),
                     r.get::<_, String>(8).unwrap_or_default(),
+                    r.get::<_, String>(9).unwrap_or_default(),
                 ))
             })?;
-            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name) in rows.flatten() {
+            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw) in rows.flatten() {
                 let parent_clean = parent.trim().to_string();
                 let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
+                let last_modified_ms = last_modified_ns.map(|ns| ns / 1_000_000);
+                let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
                 map.insert(
                     cid,
                     SummaryMeta {
@@ -370,15 +385,62 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
                         project_id,
                         parent_conversation_id: parent_clean,
                         agent_name: agent_name.trim().to_string(),
+                        raw_status: status,
+                        last_modified_ns,
+                        last_modified_ms,
                         is_child,
                         archived: false,
-                        is_running: status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0,
+                        is_running,
                     },
                 );
             }
             Ok(())
         })
         .is_ok();
+
+    let loaded_9 = loaded_10
+        || conn
+            .prepare(
+                "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name
+                 FROM conversation_summaries",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        r.get::<_, String>(4).unwrap_or_default(),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                        r.get::<_, i64>(6).unwrap_or(0),
+                        r.get::<_, String>(7).unwrap_or_default(),
+                        r.get::<_, String>(8).unwrap_or_default(),
+                    ))
+                })?;
+                for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name) in rows.flatten() {
+                    let parent_clean = parent.trim().to_string();
+                    let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                    let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
+                    map.insert(
+                        cid,
+                        SummaryMeta {
+                            title,
+                            project_id,
+                            parent_conversation_id: parent_clean,
+                            agent_name: agent_name.trim().to_string(),
+                            raw_status: status,
+                            last_modified_ns: None,
+                            last_modified_ms: None,
+                            is_child,
+                            archived: false,
+                            is_running,
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .is_ok();
 
     let loaded_7 = loaded_9
         || conn
@@ -402,6 +464,7 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
                 for (cid, title, parent, depth, status, not_idle, killed, project_id) in rows.flatten() {
                     let parent_clean = parent.trim().to_string();
                     let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                    let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
                     map.insert(
                         cid,
                         SummaryMeta {
@@ -409,9 +472,12 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
                             project_id,
                             parent_conversation_id: parent_clean,
                             agent_name: String::new(),
+                            raw_status: status,
+                            last_modified_ns: None,
+                            last_modified_ms: None,
                             is_child,
                             archived: false,
-                            is_running: status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0,
+                            is_running,
                         },
                     );
                 }
@@ -442,6 +508,9 @@ fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
                     project_id: String::new(),
                     parent_conversation_id: parent_clean,
                     agent_name: String::new(),
+                    raw_status: String::new(),
+                    last_modified_ns: None,
+                    last_modified_ms: None,
                     is_child,
                     archived: false,
                     is_running: false,
@@ -1056,6 +1125,9 @@ fn aggregate_snapshot(
                 is_high_tier,
                 is_bloated,
                 is_cold_cache,
+                is_unread: false,
+                marked_as_unread: false,
+                last_user_view_time_ms: None,
             };
             if in_carbon_alarm {
                 active_carbon_chats.push(entry.clone());

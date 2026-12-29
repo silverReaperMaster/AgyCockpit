@@ -7,6 +7,7 @@
 //!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
 //!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,12 +19,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+use crate::agy_annotations::{
+    AnnotationCache, ResolvedUnreadState, UnreadChatRow, annotations_dir_path, compute_is_unread,
+};
 use crate::agy_cockpit::{AgyCockpitHub, AskArchitectCard, CockpitFocusState};
-use crate::agy_radar_parse::list_ls_conversations_paged;
+use crate::agy_radar_parse::{list_ls_conversations_paged, summaries_db_path};
 use crate::agy_todos::CockpitTodosSnapshot;
 use crate::agy_token_burn::{
     ActiveCarbonChat, DEFAULT_ACTIVE_WINDOW_MINS, DEFAULT_CARBON_CHAT_CAP, HudTokenBurnDto,
-    TokenBurnCache, TokenBurnSnapshot, normalize_active_window_mins,
+    TokenBurnCache, TokenBurnSnapshot, load_summary_meta_map, normalize_active_window_mins,
 };
 use crate::antigravity_bridge::{BridgeHub, resolve_default_project_spine};
 use crate::antigravity_rpc::call_conversation_service;
@@ -39,6 +43,16 @@ pub struct HudSlimSnapshot {
     pub token_burn: Option<HudTokenBurnDto>,
     #[serde(default)]
     pub active_chats: Vec<ActiveCarbonChat>,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub unread_chats: Vec<UnreadChatRow>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedUnreadState {
+    by_id: HashMap<String, ResolvedUnreadState>,
+    unread_chats: Vec<UnreadChatRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +72,8 @@ pub struct CockpitStore {
     pub(crate) cockpit: AgyCockpitHub,
     pub(crate) bridge: BridgeHub,
     pub(crate) token_burn: TokenBurnCache,
+    pub(crate) annotations: AnnotationCache,
+    unread_state: Arc<Mutex<CachedUnreadState>>,
     pub(crate) boot_id: Arc<str>,
     pub(crate) auth_token: Arc<str>,
     pub(crate) ui_cookie_token: Arc<str>,
@@ -217,6 +233,8 @@ impl CockpitStore {
             cockpit: AgyCockpitHub::new(),
             bridge: BridgeHub::new(),
             token_burn: TokenBurnCache::new(),
+            annotations: AnnotationCache::new(),
+            unread_state: Arc::new(Mutex::new(CachedUnreadState::default())),
             boot_id,
             auth_token,
             ui_cookie_token,
@@ -408,14 +426,134 @@ impl CockpitStore {
         snap
     }
 
+    /// Incrementally updates `.pbtxt` read/unread state correlated against read-only `conversation_summaries.db`.
+    /// Pass `Some(ids)` on targeted `ReadDirectoryChangesW` hits so only the modified `.pbtxt` file(s) are stat'd.
+    /// Pass `None` on boot / overflow / periodic sync to sweep modified `.pbtxt` entries via `(len, mtime_ns)`.
+    pub(crate) fn refresh_unread_state(&self, dirty_ids: Option<&[String]>) -> bool {
+        let ann_dir = annotations_dir_path();
+        match dirty_ids {
+            Some(ids) => self.annotations.refresh_dirty(&ann_dir, ids),
+            None => self.annotations.refresh_all_dir(&ann_dir),
+        }
+        let summaries = load_summary_meta_map(&summaries_db_path());
+        let ann_map = self.annotations.snapshot_map();
+
+        let mut by_id: HashMap<String, ResolvedUnreadState> = HashMap::with_capacity(summaries.len());
+        let mut unread_chats: Vec<UnreadChatRow> = Vec::new();
+
+        for (cid, meta) in &summaries {
+            let ann = ann_map.get(cid).copied().unwrap_or_default();
+            let archived = meta.archived || ann.archived;
+            let is_unread = if meta.is_child || archived {
+                false
+            } else {
+                compute_is_unread(
+                    ann.marked_as_unread,
+                    &meta.raw_status,
+                    meta.last_modified_ns,
+                    ann.last_user_view_time_ns,
+                )
+            };
+            by_id.insert(
+                cid.clone(),
+                ResolvedUnreadState {
+                    is_unread,
+                    marked_as_unread: ann.marked_as_unread,
+                    last_user_view_time_ms: ann.last_user_view_time_ms,
+                    last_modified_time_ms: meta.last_modified_ms,
+                    archived,
+                },
+            );
+            if is_unread {
+                let label = if !meta.title.trim().is_empty() {
+                    meta.title.trim().to_string()
+                } else {
+                    cid.chars().take(12).collect()
+                };
+                unread_chats.push(UnreadChatRow {
+                    conversation_id: cid.clone(),
+                    project_id: meta.project_id.clone(),
+                    project_name: String::new(),
+                    spine_hex: String::new(),
+                    label,
+                    is_unread: true,
+                    marked_as_unread: ann.marked_as_unread,
+                    last_user_view_time_ms: ann.last_user_view_time_ms,
+                    last_modified_time_ms: meta.last_modified_ms,
+                    is_running: meta.is_running,
+                });
+            }
+        }
+
+        unread_chats.sort_by(|a, b| {
+            b.marked_as_unread
+                .cmp(&a.marked_as_unread)
+                .then_with(|| b.last_modified_time_ms.cmp(&a.last_modified_time_ms))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+
+        let Ok(mut guard) = self.unread_state.lock() else {
+            return false;
+        };
+        let changed = guard.unread_chats != unread_chats || guard.by_id != by_id;
+        guard.by_id = by_id;
+        guard.unread_chats = unread_chats;
+        changed
+    }
+
+    /// Returns cached read/unread state for `conv_id` without touching disk (sub-microsecond).
+    pub(crate) fn cached_unread_for(&self, conv_id: &str) -> ResolvedUnreadState {
+        self.unread_state
+            .lock()
+            .ok()
+            .and_then(|g| g.by_id.get(conv_id).copied())
+            .unwrap_or_default()
+    }
+
+    /// Evaluates live read/unread state directly against `(len, mtime_ns)`-cached `.pbtxt` + summary metadata
+    /// (used by auto-archive safety guards so stale cache state can never archive a newly unread chat).
+    pub(crate) fn resolve_live_unread(
+        &self,
+        conv_id: &str,
+        summary_status: Option<&str>,
+        summary_lmt_ns: Option<i64>,
+        fallback_ls_status: &str,
+        fallback_ls_update_ns: Option<i64>,
+    ) -> ResolvedUnreadState {
+        let ann = self.annotations.get_for_id(&annotations_dir_path(), conv_id);
+        let raw_status = summary_status
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_ls_status);
+        let effective_lmt_ns = match (summary_lmt_ns, fallback_ls_update_ns) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let is_unread = compute_is_unread(
+            ann.marked_as_unread,
+            raw_status,
+            effective_lmt_ns,
+            ann.last_user_view_time_ns,
+        );
+        ResolvedUnreadState {
+            is_unread,
+            marked_as_unread: ann.marked_as_unread,
+            last_user_view_time_ms: ann.last_user_view_time_ms,
+            last_modified_time_ms: effective_lmt_ns.map(|ns| ns / 1_000_000),
+            archived: ann.archived,
+        }
+    }
+
     pub fn refresh_token_burn_tick(&self) -> (TokenBurnSnapshot, bool) {
+        let unread_changed = self.refresh_unread_state(None);
         let cap = self.get_carbon_chat_cap();
         let win_mins = self.get_active_window_mins();
         let (snap, changed) = self.token_burn.refresh_default(cap, win_mins);
-        if changed {
+        if changed || unread_changed {
             self.emit("token_burn_updated", "global", "token_burn");
         }
-        (snap, changed)
+        (snap, changed || unread_changed)
     }
 
     pub fn has_sse_subscribers(&self) -> bool {
@@ -488,34 +626,63 @@ impl CockpitStore {
 
         let recent_renames = self.load_recent_renames(crate::agy_cockpit::now_ms());
 
+        let (unread_by_id, mut unread_chats) = self
+            .unread_state
+            .lock()
+            .map(|g| (g.by_id.clone(), g.unread_chats.clone()))
+            .unwrap_or_default();
+
         let mut active_chats: Vec<ActiveCarbonChat> = latest_burn
             .map(|b| b.active_chats)
             .unwrap_or_default();
+
+        let decorate_proj = |pid: &str, label: &str, project_name: &mut String, spine_hex: &mut String| {
+            let (def_name, _, def_hex) = resolve_default_project_spine(pid);
+            if let Some(&(pname, phex)) = proj_map.get(pid) {
+                if project_name.is_empty() && !pname.is_empty() {
+                    *project_name = pname.to_string();
+                }
+                if spine_hex.is_empty() && !phex.is_empty() {
+                    *spine_hex = phex.to_string();
+                }
+            } else if project_name.is_empty() && !def_name.is_empty() {
+                *project_name = def_name.to_string();
+            }
+            if spine_hex.is_empty() {
+                let hex = if !pid.trim().is_empty() {
+                    def_hex
+                } else {
+                    Self::infer_spine_hex_from_label(label)
+                };
+                *spine_hex = hex.to_string();
+            }
+        };
 
         for row in &mut active_chats {
             if let Some(prev) = recent_renames.get(&row.conversation_id) {
                 row.recently_renamed = true;
                 row.prev_label = prev.clone();
             }
-            let (def_name, _, def_hex) = resolve_default_project_spine(&row.project_id);
-            if let Some(&(pname, phex)) = proj_map.get(row.project_id.as_str()) {
-                if row.project_name.is_empty() && !pname.is_empty() {
-                    row.project_name = pname.to_string();
-                }
-                if row.spine_hex.is_empty() && !phex.is_empty() {
-                    row.spine_hex = phex.to_string();
-                }
-            } else if row.project_name.is_empty() && !def_name.is_empty() {
-                row.project_name = def_name.to_string();
+            if let Some(u) = unread_by_id.get(&row.conversation_id) {
+                row.is_unread = u.is_unread;
+                row.marked_as_unread = u.marked_as_unread;
+                row.last_user_view_time_ms = u.last_user_view_time_ms;
             }
-            if row.spine_hex.is_empty() {
-                let hex = if !row.project_id.trim().is_empty() {
-                    def_hex
-                } else {
-                    Self::infer_spine_hex_from_label(&row.label)
-                };
-                row.spine_hex = hex.to_string();
-            }
+            decorate_proj(
+                &row.project_id,
+                &row.label,
+                &mut row.project_name,
+                &mut row.spine_hex,
+            );
+        }
+
+        for row in &mut unread_chats {
+            decorate_proj(
+                &row.project_id,
+                &row.label,
+                &mut row.project_name,
+                &mut row.spine_hex,
+            );
         }
 
         active_chats.sort_by(|a, b| {
@@ -523,6 +690,7 @@ impl CockpitStore {
                 .cmp(&a.is_running)
                 .then_with(|| a.last_turn_age_secs.cmp(&b.last_turn_age_secs))
         });
+        let unread_count = unread_chats.len();
 
         Ok(HudSlimSnapshot {
             server_port: self.port,
@@ -531,6 +699,8 @@ impl CockpitStore {
             todos: fast.todos,
             token_burn,
             active_chats,
+            unread_count,
+            unread_chats,
         })
     }
 
@@ -768,6 +938,36 @@ mod tests {
         let raw2 = fs::read_to_string(&state_path).unwrap();
         let snap2: HudSlimSnapshot = serde_json::from_str(&raw2).unwrap();
         assert_eq!(snap2.focus.focus_text, "Ship file-synced HUD");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hud_slim_snapshot_serializes_exact_unread_contract_fields() {
+        let dir = std::env::temp_dir().join(format!("agy_hud_unread_dto_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CockpitStore::init(dir.join("cockpit.db"), 4320).unwrap();
+        if let Ok(mut g) = store.unread_state.lock() {
+            g.unread_chats.push(UnreadChatRow {
+                conversation_id: "5cca881b-test".to_string(),
+                project_id: "proj-1".to_string(),
+                label: "Find Neogestion Doc".to_string(),
+                is_unread: true,
+                marked_as_unread: true,
+                last_user_view_time_ms: Some(1_798_559_081_698),
+                last_modified_time_ms: Some(1_798_556_750_216),
+                ..Default::default()
+            });
+        }
+        let snap = store.build_hud_slim_snapshot().unwrap();
+        assert_eq!(snap.unread_count, 1);
+        let val = serde_json::to_value(&snap).unwrap();
+        let row = &val["unread_chats"][0];
+        assert_eq!(row["is_unread"], true);
+        assert_eq!(row["marked_as_unread"], true);
+        assert_eq!(row["last_user_view_time_ms"], 1_798_559_081_698i64);
 
         let _ = fs::remove_dir_all(&dir);
     }

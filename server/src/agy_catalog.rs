@@ -70,6 +70,12 @@ pub struct RadarThreadCard {
     pub running: bool,
     pub has_error_tail: bool,
     pub update_time_ms: u64,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub marked_as_unread: bool,
+    #[serde(default)]
+    pub last_user_view_time_ms: Option<i64>,
 }
 
 /// Search hit from `conversation_summaries.db` (`< 15 ms` FTS5 / title lookup).
@@ -85,6 +91,12 @@ pub struct SearchChatHit {
     pub step_count: i64,
     pub archived: bool,
     pub last_modified: String,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub marked_as_unread: bool,
+    #[serde(default)]
+    pub last_user_view_time_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +320,7 @@ impl CockpitStore {
         notice: Option<String>,
     ) -> Result<CockpitFullSnapshot, String> {
         let now = now_ms();
+        let _ = self.refresh_unread_state(None);
         let focus = self.get_cockpit_focus_state()?;
         let mut asks = self.list_cockpit_asks(false)?;
         let overrides = self.load_cockpit_project_overrides()?;
@@ -378,10 +391,11 @@ impl CockpitStore {
             let is_running = c.pointer("/state/runState").and_then(Value::as_str).unwrap_or("") == "RUN_STATE_RUNNING";
             let update_ms = c.pointer("/state/updateTime").and_then(Value::as_str).and_then(parse_rfc3339_ms).unwrap_or(0);
             let age_hours = if update_ms > 0 && now > update_ms { (now - update_ms) as f64 / 3_600_000.0 } else { 0.0 };
+            let unread = self.cached_unread_for(&cid);
 
             if is_done && !is_running {
                 done_visible_count += 1;
-                if !pinned && !starred && !is_keep && (is_closed || age_hours > crate::agy_hygiene::AUTO_SINK_DONE_HOURS) {
+                if !pinned && !starred && !is_keep && !unread.is_unread && (is_closed || age_hours > crate::agy_hygiene::AUTO_SINK_DONE_HOURS) {
                     stale_done_count += 1;
                 }
                 continue;
@@ -393,6 +407,8 @@ impl CockpitStore {
                     status_badge: badge, topic, full_title, preview: "Agent turn running…".to_string(),
                     ask_type: "Running".to_string(), age_label: format_age_label(update_ms, now),
                     pinned, starred, archived: false, running: true, has_error_tail: false, update_time_ms: update_ms,
+                    is_unread: unread.is_unread, marked_as_unread: unread.marked_as_unread,
+                    last_user_view_time_ms: unread.last_user_view_time_ms,
                 });
                 continue;
             }
@@ -412,6 +428,8 @@ impl CockpitStore {
                 status_badge: badge, topic, full_title, preview, ask_type: ask_type.to_string(),
                 age_label: format_age_label(update_ms, now), pinned, starred, archived: false,
                 running: false, has_error_tail: has_error, update_time_ms: update_ms,
+                is_unread: unread.is_unread, marked_as_unread: unread.marked_as_unread,
+                last_user_view_time_ms: unread.last_user_view_time_ms,
             };
             if needs_you {
                 *waiting_by_proj.entry(pid).or_insert(0) += 1;
@@ -637,9 +655,12 @@ impl CockpitStore {
                         let pid = if raw_pid.is_empty() { "outside-of-project".to_string() } else { raw_pid };
                         let disk_name = disk_map.get(&pid).map(|x| x.0.as_str()).unwrap_or("");
                         let (proj_name, proj_icon, spine_hex, _, _) = Self::decorate_project_meta(&pid, disk_name, overrides);
+                        let unread = self.cached_unread_for(&cid);
                         matched_chats.push(SearchChatHit {
                             conversation_id: cid, project_id: pid, proj_name, proj_icon, spine_hex,
                             title, preview: preview.chars().take(160).collect(), step_count, archived, last_modified: lmt,
+                            is_unread: unread.is_unread, marked_as_unread: unread.marked_as_unread,
+                            last_user_view_time_ms: unread.last_user_view_time_ms,
                         });
                     }
                 }
@@ -662,9 +683,12 @@ impl CockpitStore {
                         let pid = if raw_pid.is_empty() { "outside-of-project".to_string() } else { raw_pid };
                         let disk_name = disk_map.get(&pid).map(|x| x.0.as_str()).unwrap_or("");
                         let (proj_name, proj_icon, spine_hex, _, _) = Self::decorate_project_meta(&pid, disk_name, overrides);
+                        let unread = self.cached_unread_for(&cid);
                         matched_chats.push(SearchChatHit {
                             conversation_id: cid, project_id: pid, proj_name, proj_icon, spine_hex,
                             title, preview: preview.chars().take(160).collect(), step_count, archived: false, last_modified: lmt,
+                            is_unread: unread.is_unread, marked_as_unread: unread.marked_as_unread,
+                            last_user_view_time_ms: unread.last_user_view_time_ms,
                         });
                     }
                 }

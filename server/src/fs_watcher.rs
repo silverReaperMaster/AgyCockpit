@@ -16,15 +16,18 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::agy_annotations::annotations_dir_path;
 use crate::agy_radar_parse::{brain_dir_path, gemini_home_dir, summaries_db_path};
 use crate::store::CockpitStore;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WatchSignal {
     Todos,
     Projects,
     Transcripts,
     Summaries,
+    /// `Some(conv_ids)` for targeted `.pbtxt` changes, `None` for overflow/full rescan.
+    Annotations(Option<Vec<String>>),
 }
 
 fn norm_dir_key(p: &Path) -> String {
@@ -67,6 +70,17 @@ pub fn is_relevant_antigravity_root_change(rel_name: &str) -> bool {
 pub fn is_relevant_projects_config_change(rel_name: &str) -> bool {
     let fname = file_name_lower(rel_name);
     fname.ends_with(".json") && !fname.contains(".tmp")
+}
+
+pub fn is_relevant_annotations_change(rel_name: &str) -> bool {
+    let fname = file_name_lower(rel_name);
+    fname.ends_with(".pbtxt") && !fname.contains(".tmp")
+}
+
+fn annotation_id_from_rel_name(rel_name: &str) -> Option<String> {
+    let fname = rel_name.rsplit(['/', '\\']).next().unwrap_or(rel_name).trim();
+    let stem = fname.strip_suffix(".pbtxt")?;
+    (!stem.is_empty() && !stem.contains(".tmp")).then(|| stem.to_string())
 }
 
 #[cfg(any(windows, test))]
@@ -180,7 +194,7 @@ mod win {
     pub fn watch_directory_loop<F, G>(dir: &Path, watch_subtree: bool, matches: F, on_hit: G)
     where
         F: Fn(&str) -> bool,
-        G: Fn() -> bool,
+        G: Fn(Option<&[String]>) -> bool,
     {
         let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -227,7 +241,7 @@ mod win {
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
                     if err == ERROR_NOTIFY_ENUM_DIR {
-                        if !on_hit() {
+                        if !on_hit(None) {
                             unsafe {
                                 let _ = CloseHandle(handle);
                             }
@@ -239,7 +253,7 @@ mod win {
                 }
                 if returned == 0 {
                     // Buffer overflow fallback signals a dirty state so nothing is silently dropped.
-                    if !on_hit() {
+                    if !on_hit(None) {
                         unsafe {
                             let _ = CloseHandle(handle);
                         }
@@ -247,8 +261,11 @@ mod win {
                     }
                     continue;
                 }
-                let names = parse_notify_filenames(&buf.0, returned as usize);
-                if names.iter().any(|n| matches(n)) && !on_hit() {
+                let matched_names: Vec<String> = parse_notify_filenames(&buf.0, returned as usize)
+                    .into_iter()
+                    .filter(|n| matches(n))
+                    .collect();
+                if !matched_names.is_empty() && !on_hit(Some(&matched_names)) {
                     unsafe {
                         let _ = CloseHandle(handle);
                     }
@@ -270,7 +287,34 @@ where
     F: Fn(&str) -> bool + Send + 'static,
 {
     std::thread::spawn(move || {
-        win::watch_directory_loop(&dir, watch_subtree, matches, || tx.send(sig).is_ok());
+        win::watch_directory_loop(&dir, watch_subtree, matches, |_| tx.send(sig.clone()).is_ok());
+    });
+}
+
+#[cfg(windows)]
+fn spawn_annotations_watcher(dir: PathBuf, tx: mpsc::UnboundedSender<WatchSignal>) {
+    std::thread::spawn(move || {
+        win::watch_directory_loop(
+            &dir,
+            false,
+            is_relevant_annotations_change,
+            |names| {
+                let sig = match names {
+                    None => WatchSignal::Annotations(None),
+                    Some(list) => {
+                        let ids: Vec<String> = list
+                            .iter()
+                            .filter_map(|n| annotation_id_from_rel_name(n))
+                            .collect();
+                        if ids.is_empty() {
+                            return true;
+                        }
+                        WatchSignal::Annotations(Some(ids))
+                    }
+                };
+                tx.send(sig).is_ok()
+            },
+        );
     });
 }
 
@@ -280,6 +324,9 @@ where
     F: Fn(&str) -> bool + Send + 'static,
 {
 }
+
+#[cfg(not(windows))]
+fn spawn_annotations_watcher(_dir: PathBuf, _tx: mpsc::UnboundedSender<WatchSignal>) {}
 
 fn register_todo_dirs(
     store: &CockpitStore,
@@ -360,7 +407,10 @@ pub fn spawn_source_watchers(store: CockpitStore) {
         is_relevant_projects_config_change,
     );
 
-    // 4. Initial dynamic non-recursive `TODOS.md` + Active `SIDETRACKS.md` directory watchers
+    // 4. Non-recursive annotations watcher (`~/.gemini/antigravity/annotations/*.pbtxt`) for instant read/unread sync
+    spawn_annotations_watcher(annotations_dir_path(), tx.clone());
+
+    // 5. Initial dynamic non-recursive `TODOS.md` + Active `SIDETRACKS.md` directory watchers
     register_todo_dirs(&store, &mut registered_todo_dirs, &todos_fname, &tx);
 
     // Re-scan dynamic todo/sidetrack directories when project config or lifecycle changes via API/MCP.
@@ -385,11 +435,23 @@ pub fn spawn_source_watchers(store: CockpitStore) {
         let mut todos_deadline: Option<Instant> = None;
         let mut burn_deadline: Option<Instant> = None;
         let mut burn_max_deadline: Option<Instant> = None;
+        let mut ann_deadline: Option<Instant> = None;
+        let mut ann_max_deadline: Option<Instant> = None;
+        let mut ann_full_rescan = false;
+        let mut ann_dirty_ids: HashSet<String> = HashSet::new();
         let mut rescan_todos_dirs = false;
 
         loop {
-            let (a, b, c) = (todos_deadline, burn_deadline, burn_max_deadline);
-            let next_deadline = [a, b, c].into_iter().flatten().min();
+            let next_deadline = [
+                todos_deadline,
+                burn_deadline,
+                burn_max_deadline,
+                ann_deadline,
+                ann_max_deadline,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
 
             let maybe_sig = match next_deadline {
                 Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
@@ -419,6 +481,20 @@ pub fn spawn_source_watchers(store: CockpitStore) {
                         burn_max_deadline = Some(max_dl);
                         burn_deadline = Some((now + Duration::from_millis(350)).min(max_dl));
                     }
+                    WatchSignal::Annotations(maybe_ids) => {
+                        match maybe_ids {
+                            None => ann_full_rescan = true,
+                            Some(ids) => {
+                                for id in ids {
+                                    ann_dirty_ids.insert(id);
+                                }
+                            }
+                        }
+                        let max_dl = ann_max_deadline
+                            .unwrap_or_else(|| now + Duration::from_millis(300));
+                        ann_max_deadline = Some(max_dl);
+                        ann_deadline = Some((now + Duration::from_millis(80)).min(max_dl));
+                    }
                 }
                 continue;
             }
@@ -432,6 +508,28 @@ pub fn spawn_source_watchers(store: CockpitStore) {
                     register_todo_dirs(&store, &mut registered_todo_dirs, &todos_fname, &tx);
                 }
                 store.emit("cockpit_updated", "", "fs_todos");
+            }
+
+            let ann_due = ann_deadline.is_some_and(|dl| now >= dl)
+                || ann_max_deadline.is_some_and(|dl| now >= dl);
+            if ann_due {
+                ann_deadline = None;
+                ann_max_deadline = None;
+                let do_full = ann_full_rescan;
+                ann_full_rescan = false;
+                let dirty_batch: Vec<String> = ann_dirty_ids.drain().collect();
+                let st = store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let changed = if do_full {
+                        st.refresh_unread_state(None)
+                    } else {
+                        st.refresh_unread_state(Some(&dirty_batch))
+                    };
+                    if changed {
+                        st.emit("cockpit_updated", "", "annotations");
+                    }
+                })
+                .await;
             }
 
             let burn_due = burn_deadline.is_some_and(|dl| now >= dl)
@@ -478,6 +576,14 @@ mod tests {
         assert!(is_relevant_projects_config_change("38102aa8.json"));
         assert!(!is_relevant_projects_config_change("38102aa8.json.tmp"));
         assert!(!is_relevant_projects_config_change("README.md"));
+
+        assert!(is_relevant_annotations_change("5cca881b-410b-4b5d-9f0c-4852a5c265e9.pbtxt"));
+        assert!(!is_relevant_annotations_change("5cca881b.pbtxt.tmp"));
+        assert!(!is_relevant_annotations_change("notes.md"));
+        assert_eq!(
+            annotation_id_from_rel_name("dir\\5cca881b-410b-4b5d-9f0c-4852a5c265e9.pbtxt"),
+            Some("5cca881b-410b-4b5d-9f0c-4852a5c265e9".to_string())
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
 //!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
 
+mod agy_annotations;
 mod agy_catalog;
 mod agy_cockpit;
 mod agy_hygiene;
@@ -180,6 +181,7 @@ async fn run_server(
     {
         let boot_store = store.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            boot_store.refresh_unread_state(None);
             boot_store.refresh_token_burn_tick();
             let _ = boot_store.write_hud_state_if_changed();
         })
