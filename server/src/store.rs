@@ -444,14 +444,21 @@ impl CockpitStore {
         for (cid, meta) in &summaries {
             let ann = ann_map.get(cid).copied().unwrap_or_default();
             let archived = meta.archived || ann.archived;
-            let is_unread = if meta.is_child || archived {
+            let is_cli = meta.source == "CORTEX_TRAJECTORY_SOURCE_CLI"
+                || meta.project_id == "default-cli-project";
+            // UI / scheduled Desktop chats with an annotation `.pbtxt` and >=1 step that have never
+            // been opened yet lack `last_user_view_time` (protobuf default 0 -> unread once idle).
+            let effective_view_ns = ann.last_user_view_time_ns.or_else(|| {
+                (ann.file_exists && !is_cli && meta.step_count > 0).then_some(0)
+            });
+            let is_unread = if meta.is_child || archived || is_cli || (meta.is_running && !ann.marked_as_unread) {
                 false
             } else {
                 compute_is_unread(
                     ann.marked_as_unread,
                     &meta.raw_status,
                     meta.last_modified_ns,
-                    ann.last_user_view_time_ns,
+                    effective_view_ns,
                 )
             };
             by_id.insert(
@@ -530,11 +537,14 @@ impl CockpitStore {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let effective_view_ns = ann
+            .last_user_view_time_ns
+            .or_else(|| ann.file_exists.then_some(0));
         let is_unread = compute_is_unread(
             ann.marked_as_unread,
             raw_status,
             effective_lmt_ns,
-            ann.last_user_view_time_ns,
+            effective_view_ns,
         );
         ResolvedUnreadState {
             is_unread,

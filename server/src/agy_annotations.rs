@@ -34,6 +34,7 @@ pub fn annotations_dir_path() -> PathBuf {
 /// Parsed read/unread and archive fields extracted from a single `<conversation_id>.pbtxt` file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnnotationReadState {
+    pub file_exists: bool,
     pub last_user_view_time_ms: Option<i64>,
     pub last_user_view_time_ns: Option<i64>,
     pub marked_as_unread: bool,
@@ -271,6 +272,7 @@ fn parse_timestamp_block(bytes: &[u8], open_brace_idx: usize) -> (Option<i64>, O
 }
 
 /// Parses Antigravity plain-text protobuf annotation files (`~/.gemini/antigravity/annotations/<id>.pbtxt`).
+/// Sets `file_exists = true` only when at least one valid textproto field key is present (ignoring empty or NUL-corrupted files).
 pub fn parse_annotation_pbtxt(raw: &str) -> AnnotationReadState {
     let bytes = raw.as_bytes();
     let mut state = AnnotationReadState::default();
@@ -299,9 +301,13 @@ pub fn parse_annotation_pbtxt(raw: &str) -> AnnotationReadState {
         let mut j = skip_ws_and_comments(bytes, after_key);
         let has_colon = j < bytes.len() && bytes[j] == b':';
         if has_colon {
+            state.file_exists = true;
             j += 1;
         }
         j = skip_ws_and_comments(bytes, j);
+        if j < bytes.len() && bytes[j] == b'{' {
+            state.file_exists = true;
+        }
 
         match key {
             "last_user_view_time" if j < bytes.len() && bytes[j] == b'{' => {
@@ -562,13 +568,28 @@ mod tests {
             Some(view_ns + 90_000_000_000),
             Some(view_ns)
         ));
-        // Missing view watermark without manual flag -> NOT unread (avoids legacy/cron false positives)
+        // Missing view watermark without .pbtxt -> NOT unread (avoids CLI/pre-annotations false positives)
         assert!(!compute_is_unread(
             false,
             "CASCADE_RUN_STATUS_IDLE",
             Some(view_ns),
             None
         ));
+        // Never-opened UI / scheduled chat (.pbtxt exists without last_user_view_time -> effective view 0) -> UNREAD once idle!
+        let never_opened = parse_annotation_pbtxt(r#"title:"🔴 ✓[DONE] Nightly Focus & Wins"  tags:"status:done""#);
+        assert!(never_opened.file_exists);
+        assert_eq!(never_opened.last_user_view_time_ns, None);
+        let eff_view = never_opened.last_user_view_time_ns.or_else(|| never_opened.file_exists.then_some(0));
+        assert!(compute_is_unread(
+            false,
+            "CASCADE_RUN_STATUS_IDLE",
+            Some(view_ns),
+            eff_view
+        ));
+        // NUL-corrupted or empty .pbtxt files do NOT set file_exists=true
+        let nul_corrupted = parse_annotation_pbtxt("\0\0\0\0\0\0\0\0");
+        assert!(!nul_corrupted.file_exists);
+        assert!(!parse_annotation_pbtxt("   \n  ").file_exists);
     }
 
     #[test]

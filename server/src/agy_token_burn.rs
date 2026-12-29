@@ -332,6 +332,8 @@ impl From<&TokenBurnSnapshot> for HudTokenBurnDto {
 pub(crate) struct SummaryMeta {
     pub title: String,
     pub project_id: String,
+    pub source: String,
+    pub step_count: i64,
     pub parent_conversation_id: String,
     pub agent_name: String,
     pub raw_status: String,
@@ -352,9 +354,9 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
     };
     let _ = conn.busy_timeout(Duration::from_millis(600));
 
-    let loaded_10 = conn
+    let loaded_12 = conn
         .prepare(
-            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time
+            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time, source, step_count
              FROM conversation_summaries",
         )
         .and_then(|mut stmt| {
@@ -370,9 +372,11 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                     r.get::<_, String>(7).unwrap_or_default(),
                     r.get::<_, String>(8).unwrap_or_default(),
                     r.get::<_, String>(9).unwrap_or_default(),
+                    r.get::<_, String>(10).unwrap_or_default(),
+                    r.get::<_, i64>(11).unwrap_or(0),
                 ))
             })?;
-            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw) in rows.flatten() {
+            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw, source, step_count) in rows.flatten() {
                 let parent_clean = parent.trim().to_string();
                 let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
                 let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
@@ -383,6 +387,8 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                     SummaryMeta {
                         title,
                         project_id,
+                        source,
+                        step_count,
                         parent_conversation_id: parent_clean,
                         agent_name: agent_name.trim().to_string(),
                         raw_status: status,
@@ -397,6 +403,55 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
             Ok(())
         })
         .is_ok();
+
+    let loaded_10 = loaded_12
+        || conn
+            .prepare(
+                "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time
+                 FROM conversation_summaries",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        r.get::<_, String>(4).unwrap_or_default(),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                        r.get::<_, i64>(6).unwrap_or(0),
+                        r.get::<_, String>(7).unwrap_or_default(),
+                        r.get::<_, String>(8).unwrap_or_default(),
+                        r.get::<_, String>(9).unwrap_or_default(),
+                    ))
+                })?;
+                for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw) in rows.flatten() {
+                    let parent_clean = parent.trim().to_string();
+                    let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                    let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
+                    let last_modified_ms = last_modified_ns.map(|ns| ns / 1_000_000);
+                    let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
+                    map.insert(
+                        cid,
+                        SummaryMeta {
+                            title,
+                            project_id,
+                            source: String::new(),
+                            step_count: 1,
+                            parent_conversation_id: parent_clean,
+                            agent_name: agent_name.trim().to_string(),
+                            raw_status: status,
+                            last_modified_ns,
+                            last_modified_ms,
+                            is_child,
+                            archived: false,
+                            is_running,
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .is_ok();
 
     let loaded_9 = loaded_10
         || conn
@@ -427,6 +482,8 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                         SummaryMeta {
                             title,
                             project_id,
+                            source: String::new(),
+                            step_count: 1,
                             parent_conversation_id: parent_clean,
                             agent_name: agent_name.trim().to_string(),
                             raw_status: status,
@@ -470,6 +527,8 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                         SummaryMeta {
                             title,
                             project_id,
+                            source: String::new(),
+                            step_count: 1,
                             parent_conversation_id: parent_clean,
                             agent_name: String::new(),
                             raw_status: status,
@@ -505,15 +564,9 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                 cid,
                 SummaryMeta {
                     title,
-                    project_id: String::new(),
                     parent_conversation_id: parent_clean,
-                    agent_name: String::new(),
-                    raw_status: String::new(),
-                    last_modified_ns: None,
-                    last_modified_ms: None,
                     is_child,
-                    archived: false,
-                    is_running: false,
+                    ..SummaryMeta::default()
                 },
             );
         }

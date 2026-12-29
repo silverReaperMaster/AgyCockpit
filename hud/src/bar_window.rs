@@ -887,9 +887,22 @@ fn dispatch_click(hwnd: HWND, x: i32, y: i32) {
             }
             fire_ask_resolution(shared, hwnd_bits, ask_id, choice, is_hygiene);
         }
-        HudAction::ToggleActiveChatsDrawer | HudAction::OpenUnreadChats => {
+        HudAction::ToggleActiveChatsDrawer => {
             if let Ok(mut ui) = BAR_UI.lock() {
                 ui.drawer.active.toggle(ActiveDrawer::ActiveChats);
+                ui.drawer.active_window_dropdown_open = false;
+                ui.hover_idx = None;
+            }
+            sync_geometry_and_visibility(hwnd, true);
+        }
+        HudAction::OpenUnreadChats => {
+            if let Ok(mut ui) = BAR_UI.lock() {
+                if ui.drawer.active == ActiveDrawer::ActiveChats && ui.drawer.active_chats_scroll == 0 {
+                    ui.drawer.active = ActiveDrawer::None;
+                } else {
+                    ui.drawer.active = ActiveDrawer::ActiveChats;
+                    ui.drawer.active_chats_scroll = 0;
+                }
                 ui.drawer.active_window_dropdown_open = false;
                 ui.hover_idx = None;
             }

@@ -57,9 +57,12 @@ pub fn build_display_chat_rows<'a>(
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(active_chats.len());
     let mut out: Vec<DrawerChatRow<'a>> = Vec::with_capacity(active_chats.len() + unread_chats.len());
 
+    let mut active_unread: Vec<DrawerChatRow<'a>> = Vec::new();
+    let mut active_read: Vec<DrawerChatRow<'a>> = Vec::new();
+
     for c in active_chats {
         seen.insert(c.conversation_id.as_str());
-        out.push(DrawerChatRow {
+        let row = DrawerChatRow {
             conversation_id: &c.conversation_id,
             project_id: &c.project_id,
             project_name: &c.project_name,
@@ -76,8 +79,17 @@ pub fn build_display_chat_rows<'a>(
             is_unread: c.is_unread,
             marked_as_unread: c.marked_as_unread,
             is_outside_window_unread: false,
-        });
+        };
+        if row.is_unread {
+            active_unread.push(row);
+        } else {
+            active_read.push(row);
+        }
     }
+
+    // Surface all unread rows at the very top of the drawer (active-window unread first, then older unread)
+    // so clicking `[N Unread]` in the HUD bar always reveals every unread thread at Row #1 without scrolling.
+    out.extend(active_unread);
 
     for u in unread_chats {
         if !u.is_unread || seen.contains(u.conversation_id.as_str()) {
@@ -107,6 +119,8 @@ pub fn build_display_chat_rows<'a>(
             is_outside_window_unread: true,
         });
     }
+
+    out.extend(active_read);
     out
 }
 
@@ -605,15 +619,18 @@ pub fn paint_active_chats_drawer(
             }
 
             if chat.is_unread {
-                let unread_w = if chat.marked_as_unread { 68 } else { 60 };
-                let rc_unread = rrow.take(unread_w);
-                let unread_lbl = if chat.marked_as_unread { "UNREAD*" } else { "UNREAD" };
+                let rc_unread = rrow.take(66);
+                let border_col = if chat.marked_as_unread {
+                    Rgba::from_u8(165, 243, 252, 1.0)
+                } else {
+                    Rgba::from_u8(186, 230, 253, 0.95)
+                };
                 canvas.draw_badge_pill(
                     rc_unread,
-                    unread_lbl,
-                    Rgba::from_u8(14, 52, 88, 0.96),
-                    Rgba::from_u8(56, 189, 248, 0.95),
-                    Rgba::from_u8(224, 242, 254, 1.0),
+                    "UNREAD",
+                    Rgba::from_u8(2, 132, 199, 0.96),
+                    border_col,
+                    Rgba::from_u8(255, 255, 255, 1.0),
                     TextStyle::Bold,
                 );
             }
@@ -815,12 +832,19 @@ mod tests {
     }
 
     #[test]
-    fn display_rows_deduplicate_active_and_include_older_unread_chats() {
-        let active = vec![super::HudActiveChatRow {
-            conversation_id: "c1".to_string(),
-            is_unread: true,
-            ..Default::default()
-        }];
+    fn display_rows_float_all_unread_chats_to_top_and_deduplicate() {
+        let active = vec![
+            super::HudActiveChatRow {
+                conversation_id: "c_read".to_string(),
+                is_unread: false,
+                ..Default::default()
+            },
+            super::HudActiveChatRow {
+                conversation_id: "c1".to_string(),
+                is_unread: true,
+                ..Default::default()
+            },
+        ];
         let unread = vec![
             super::HudUnreadChatRow {
                 conversation_id: "c1".to_string(),
@@ -834,11 +858,15 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(super::count_display_chat_rows(&active, &unread), 2);
+        assert_eq!(super::count_display_chat_rows(&active, &unread), 3);
         let rows = super::build_display_chat_rows(&active, &unread);
-        assert_eq!(rows.len(), 2);
-        assert!(!rows[0].is_outside_window_unread);
-        assert!(rows[1].is_outside_window_unread && rows[1].marked_as_unread);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].conversation_id, "c1");
+        assert!(rows[0].is_unread && !rows[0].is_outside_window_unread);
+        assert_eq!(rows[1].conversation_id, "c2");
+        assert!(rows[1].is_unread && rows[1].is_outside_window_unread && rows[1].marked_as_unread);
+        assert_eq!(rows[2].conversation_id, "c_read");
+        assert!(!rows[2].is_unread);
         assert!(
             compute_active_chats_drawer_height(&active, &unread, false)
                 > compute_active_chats_drawer_height(&active, &[], false)
