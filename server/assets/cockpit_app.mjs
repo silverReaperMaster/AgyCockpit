@@ -319,10 +319,25 @@ function renderProjectsTopBar(snap) {
   `;
 }
 
+function parseRecChoice(rec) {
+  const low = String(rec || '').trim().toLowerCase();
+  if (!low) return '';
+  if (low === 'a' || low.startsWith('option a') || /^a[\s:—\-]/.test(low)) return 'a';
+  if (low === 'b' || low.startsWith('option b') || /^b[\s:—\-]/.test(low)) return 'b';
+  return '';
+}
+
 function renderAskCard(a) {
   const busy = state.busyKey === a.ask_id;
   const dis = busy ? 'disabled' : '';
   const noteVal = state.askNotes[a.ask_id] || '';
+  const recChoice = parseRecChoice(a.recommendation);
+  const detailLines = String(a.details || '')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
   return `
     <div class="card ask-card" style="border-left: 4px solid ${esc(a.spine_hex)};">
       <div class="row-between">
@@ -331,22 +346,29 @@ function renderAskCard(a) {
           <span class="proj-name">${esc(a.project)}</span>
           ${
             a.live_waiting
-              ? `<span class="pill pill-live"><span class="pulse-dot"></span> LIVE AGENT WAITING</span>`
-              : `<span class="pill pill-warn">⏸ PARKED ASK</span>`
+              ? `<span class="pill pill-live"><span class="pulse-dot"></span> LIVE</span>`
+              : `<span class="pill pill-warn">⏸ PARKED</span>`
           }
         </div>
         <button class="btn-link" data-ask-id="${esc(a.ask_id)}" data-ask-choice="dismiss" ${dis} title="Dismiss">✕</button>
       </div>
       <div class="card-title">${esc(a.question)}</div>
-      ${a.context_line ? `<div class="muted-xs">${esc(a.context_line)}</div>` : ''}
-      ${a.recommendation ? `<div class="muted-xs warn-text">💡 Recommended: ${esc(a.recommendation)}</div>` : ''}
+      ${a.context_line ? `<div class="muted-xs mono">${esc(a.context_line)}</div>` : ''}
+      ${a.recommendation ? `<div class="muted-xs warn-text">★ Rec: ${esc(a.recommendation)}</div>` : ''}
+      ${
+        detailLines.length > 0
+          ? `<div class="preview-box" style="display:flex;flex-direction:column;gap:3px;">
+               ${detailLines.map((line) => `<div>${esc(line)}</div>`).join('')}
+             </div>`
+          : ''
+      }
       <div class="ab-grid">
         <button class="btn btn-ab btn-ab-a" data-ask-id="${esc(a.ask_id)}" data-ask-choice="a" ${dis}>
-          <span class="ab-tag">Option A</span>
+          <span class="ab-tag">Option A${recChoice === 'a' ? ' ★ Recommended' : ''}</span>
           <span>${esc(a.option_a)}</span>
         </button>
         <button class="btn btn-ab btn-ab-b" data-ask-id="${esc(a.ask_id)}" data-ask-choice="b" ${dis}>
-          <span class="ab-tag">Option B</span>
+          <span class="ab-tag">Option B${recChoice === 'b' ? ' ★ Recommended' : ''}</span>
           <span>${esc(a.option_b)}</span>
         </button>
       </div>

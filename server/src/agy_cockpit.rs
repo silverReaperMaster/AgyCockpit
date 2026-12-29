@@ -135,6 +135,16 @@ fn default_todo_cap_val() -> usize {
     crate::agy_todos::TODO_ACTIVE_CAP
 }
 
+fn normalize_ask_details(raw: &str) -> String {
+    raw.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\r\n", "\n")
+        .trim()
+        .chars()
+        .take(900)
+        .collect()
+}
+
 /// Mutation payload for Focus Anchor, Main Priority Project, Recharge Timer (`[+15m Finish Key]`), and `[Monitor-2 HUD: ON/OFF]`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CockpitFocusOpRequest {
@@ -880,6 +890,7 @@ impl CockpitStore {
             } else {
                 "parked_ask".to_string()
             };
+            let details = normalize_ask_details(&details);
             let triage_items: Vec<AskTriageItem> =
                 serde_json::from_str(&triage_items_json).unwrap_or_default();
             out.push(AskArchitectCard {
@@ -915,7 +926,7 @@ impl CockpitStore {
         if q.is_empty() || a.is_empty() || b.is_empty() {
             return Err("question, option_a, and option_b are all required".to_string());
         }
-        let details: String = req.details.trim().chars().take(800).collect();
+        let details = normalize_ask_details(&req.details);
         let ts = now_ms();
         let seq = ASK_SEQ.fetch_add(1, Ordering::Relaxed);
         let ask_id = format!("ask-{ts:x}-{seq}");

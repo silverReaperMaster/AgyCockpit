@@ -163,6 +163,8 @@ pub struct HudAskDto {
     #[serde(default)]
     pub spine_hex: String,
     #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
     pub question: String,
     #[serde(default)]
     pub option_a: String,
@@ -202,6 +204,37 @@ impl HudAskDto {
             Some("b")
         } else {
             None
+        }
+    }
+
+    /// Extracts the human-readable `"why"` clause from `recommendation` (stripping leading `"Option A — "` boilerplate).
+    pub fn recommendation_why(&self) -> Option<String> {
+        let raw = self.recommendation.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let low = raw.to_ascii_lowercase();
+        let rest = if low.starts_with("option a") || low.starts_with("option b") {
+            &raw[8..]
+        } else if (low.starts_with('a') || low.starts_with('b'))
+            && raw
+                .chars()
+                .nth(1)
+                .is_none_or(|c| matches!(c, ' ' | ':' | '-' | '—' | '–' | '.'))
+        {
+            &raw[1..]
+        } else {
+            return Some(raw.to_string());
+        };
+        let cleaned = rest
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '-' | '—' | '–' | '.' | ',' | '(' | ')')
+            })
+            .trim();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_string())
         }
     }
 }

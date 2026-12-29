@@ -779,29 +779,35 @@ impl<'a> HudCanvas<'a> {
         style_badge: TextStyle,
         style_text: TextStyle,
     ) {
-        self.fill_rounded_rect(rc, 8.0, bg);
+        let is_rec = badge.is_some_and(|(t, _, _)| t.contains('★') || t.contains("REC"));
+        self.fill_rounded_rect(rc, 7.5, bg);
         self.draw_line(
             rc.left as f32 + 7.0,
             rc.top as f32 + 1.0,
             rc.right as f32 - 7.0,
             rc.top as f32 + 1.0,
-            Rgba::from_u8(255, 255, 255, 0.08),
+            Rgba::from_u8(255, 255, 255, if is_rec { 0.13 } else { 0.07 }),
             1.0,
         );
-        self.stroke_rounded_rect(rc, 8.0, border, 1.0);
+        self.stroke_rounded_rect(rc, 7.5, border, if is_rec { 1.35 } else { 1.0 });
 
         let mut text_left = rc.left + 10;
         if let Some((b_txt, b_bg, b_fg)) = badge {
             let b_w = ((b_txt.chars().count() as i32) * 7 + 14).clamp(26, 56);
-            let cy = (rc.top + rc.bottom) / 2;
+            let btn_h = rc.bottom - rc.top;
+            let b_top = if btn_h >= 56 {
+                rc.top + 8
+            } else {
+                (rc.top + rc.bottom) / 2 - 9
+            };
             let b_rc = RECT {
                 left: rc.left + 8,
-                top: cy - 9,
+                top: b_top,
                 right: rc.left + 8 + b_w,
-                bottom: cy + 9,
+                bottom: b_top + 18,
             };
             self.draw_badge_pill(b_rc, b_txt, b_bg, b_fg, b_fg, style_badge);
-            text_left = b_rc.right + 8;
+            text_left = b_rc.right + 9;
         }
 
         let trc = RECT {

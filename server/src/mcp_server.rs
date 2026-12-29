@@ -250,13 +250,13 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Project name or ANTIGRAVITY_PROJECT_ID." },
-                    "question": { "type": "string", "description": "1-sentence high-signal question." },
-                    "option_a": { "type": "string", "description": "Crisp Option A label + tradeoff." },
-                    "option_b": { "type": "string", "description": "Crisp Option B label + tradeoff." },
-                    "recommendation": { "type": "string", "description": "Optional 'Option A' or 'Option B' with 1-clause why." },
-                    "context_line": { "type": "string", "description": "Optional 1-line file/module hotspot context." },
-                    "details": { "type": "string", "description": "Optional multi-line bulleted tradeoffs or risks (<= 6 short lines, separated by \\n) revealed when the architect clicks to expand the Monitor-2 HUD card." },
-                    "conversation_id": { "type": "string", "description": "Optional ANTIGRAVITY_CONVERSATION_ID." },
+                    "question": { "type": "string", "description": "1-sentence high-signal A-vs-B fork question (<= 140 chars so both sides of the fork read cleanly at a glance)." },
+                    "option_a": { "type": "string", "description": "Crisp Option A headline + key tradeoff (<= 115 chars; move itemized file/metric lists into 'details')." },
+                    "option_b": { "type": "string", "description": "Crisp Option B headline + key tradeoff (<= 115 chars; move itemized file/metric lists into 'details')." },
+                    "recommendation": { "type": "string", "description": "Optional 'Option A — <1-clause why>' or 'Option B — <1-clause why>' (<= 120 chars)." },
+                    "context_line": { "type": "string", "description": "Optional 1-line file/module hotspot path (<= 95 chars)." },
+                    "details": { "type": "string", "description": "Optional multi-line bulleted tradeoffs, specs, or risks (<= 6 short lines separated by real newline \\n) revealed when expanding Details on the HUD card." },
+                    "conversation_id": { "type": "string", "description": "Optional ANTIGRAVITY_CONVERSATION_ID so the HUD displays the exact asking chat topic." },
                     "timeout_secs": { "type": "integer", "description": "Seconds to wait for instant 1-click HUD answer before parking (default 90)." }
                 },
                 "required": ["project", "question", "option_a", "option_b"]

@@ -539,12 +539,13 @@ fn compute_target_window_height(
     minimized: bool,
     drawer: TodoDrawerState,
     ask_ui: &AskCardUiState,
+    bar_w: i32,
 ) -> i32 {
     if minimized {
         return COLLAPSED_HEIGHT;
     }
     let base = match st.snapshot.asks.first() {
-        Some(ask) => COLLAPSED_HEIGHT + compute_ask_card_height(ask, ask_ui),
+        Some(ask) => COLLAPSED_HEIGHT + compute_ask_card_height(ask, ask_ui, bar_w),
         None => COLLAPSED_HEIGHT,
     };
     match drawer.active {
@@ -617,7 +618,6 @@ fn sync_geometry_and_visibility(hwnd: HWND, interactive: bool) {
     }
     let ask_ui = sync_ask_ui_for_snapshot(&mut ui, &st);
     let should_show = !ui.user_hidden && (st.snapshot.focus.hud_enabled || !st.connected);
-    let target_h = compute_target_window_height(&st, ui.minimized, ui.drawer, &ask_ui);
     let (mut next_x, mut next_y, target_w) = if ui.drag.is_some() {
         (ui.cur_x, ui.cur_y, ui.cur_width)
     } else {
@@ -629,6 +629,7 @@ fn sync_geometry_and_visibility(hwnd: HWND, interactive: bool) {
             dpi,
         )
     };
+    let target_h = compute_target_window_height(&st, ui.minimized, ui.drawer, &ask_ui, target_w);
     drop(st);
 
     let target_px_w = scale_px(target_w, dpi);
@@ -636,7 +637,7 @@ fn sync_geometry_and_visibility(hwnd: HWND, interactive: bool) {
     let pad_px = scale_px(SHADOW_PAD, dpi);
 
     if !ui.minimized
-        && (ui.drawer.is_open() || ask_ui.expanded)
+        && target_h > COLLAPSED_HEIGHT
         && ui.drag.is_none()
         && let Some(work) = query_nearest_work_rect(next_x, next_y, target_px_w, scale_px(COLLAPSED_HEIGHT, dpi))
         && next_y + target_px_h > work.bottom
