@@ -21,7 +21,7 @@ use crate::agy_radar_parse::{
     parse_rfc3339_ns, parse_title_parts, status_badge_for, summaries_db_path,
 };
 use crate::agy_todos::{TodosMutateRequest, mutate_todos_with_cap};
-use crate::agy_token_burn::load_summary_meta_map;
+use crate::agy_token_burn::{is_ls_child_conversation, load_summary_meta_map};
 use crate::antigravity_rpc::call_conversation_service;
 use crate::store::CockpitStore;
 
@@ -195,15 +195,11 @@ impl CockpitStore {
                     .get(pid)
                     .is_some_and(|ov| ov.lifecycle == "active");
                 let vis_top = if is_active_proj && !cur_archived {
+                    let summaries = load_summary_meta_map(&summaries_db_path());
                     list_ls_conversations_paged(&ls_addr, &csrf, Some(pid), false, 1)
                         .unwrap_or_default()
                         .iter()
-                        .filter(|c| {
-                            c.pointer("/metadata/parentConversationId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .is_empty()
-                        })
+                        .filter(|c| !is_ls_child_conversation(c, Some(&summaries)))
                         .count()
                 } else {
                     0
@@ -279,25 +275,18 @@ impl CockpitStore {
         let mut note = format!("Set project lifecycle to {next}");
         if let Some((ls_addr, csrf)) = self.resolve_ls_creds() {
             if next == "active" {
+                let summaries = load_summary_meta_map(&summaries_db_path());
                 let vis = list_ls_conversations_paged(&ls_addr, &csrf, Some(pid), false, 1)
                     .unwrap_or_default();
                 let top_vis = vis
                     .iter()
-                    .filter(|c| {
-                        c.pointer("/metadata/parentConversationId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                    })
+                    .filter(|c| !is_ls_child_conversation(c, Some(&summaries)))
                     .count();
                 if top_vis == 0
                     && let Ok(all) = list_ls_conversations_paged(&ls_addr, &csrf, Some(pid), true, 1)
-                    && let Some(anchor) = all.into_iter().find(|c| {
-                        c.pointer("/metadata/parentConversationId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                    })
+                    && let Some(anchor) = all
+                        .into_iter()
+                        .find(|c| !is_ls_child_conversation(c, Some(&summaries)))
                     && let Some(cid) = anchor.get("id").and_then(Value::as_str)
                 {
                     let _ = call_conversation_service(
@@ -353,10 +342,7 @@ impl CockpitStore {
 
         let mut visible_per_proj: HashMap<String, usize> = HashMap::new();
         for c in &convs {
-            if c.pointer("/metadata/parentConversationId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if is_ls_child_conversation(c, Some(&summaries)) {
                 continue;
             }
             let pid = c
@@ -372,10 +358,7 @@ impl CockpitStore {
         let mut floor_kept = 0usize;
 
         for c in &convs {
-            if c.pointer("/metadata/parentConversationId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if is_ls_child_conversation(c, Some(&summaries)) {
                 continue;
             }
             let Some(cid) = c.get("id").and_then(Value::as_str) else {
@@ -482,14 +465,12 @@ impl CockpitStore {
             .and_then(|m| m.get("close_triage_next_due_ms").and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
 
+        let summaries = load_summary_meta_map(&summaries_db_path());
         let mut visible_per_proj: HashMap<String, usize> = HashMap::new();
         let mut elig_by_proj: HashMap<String, Vec<RadarThreadCard>> = HashMap::new();
 
         for c in visible_convs {
-            if c.pointer("/metadata/parentConversationId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if is_ls_child_conversation(c, Some(&summaries)) {
                 continue;
             }
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").trim();
@@ -761,13 +742,11 @@ impl CockpitStore {
                 .collect()
         };
 
+        let summaries = load_summary_meta_map(&summaries_db_path());
         let mut visible_per_proj: HashMap<String, usize> = HashMap::new();
         let mut conv_by_id: HashMap<String, &Value> = HashMap::new();
         for c in &convs {
-            if c.pointer("/metadata/parentConversationId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if is_ls_child_conversation(c, Some(&summaries)) {
                 continue;
             }
             if let Some(cid) = c.get("id").and_then(Value::as_str) {
@@ -913,10 +892,7 @@ impl CockpitStore {
                 // Auto-archive overflow `status:closed` anchors and `> 5h` untouched `DONE` chats (oldest-first so Active 1-chat floor keeps the newest).
                 let mut vis_per_proj: HashMap<String, usize> = HashMap::new();
                 for c in &convs {
-                    if c.pointer("/metadata/parentConversationId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    {
+                    if is_ls_child_conversation(c, Some(&summaries)) {
                         continue;
                     }
                     let pid = c
@@ -937,10 +913,7 @@ impl CockpitStore {
                 });
                 for idx in order {
                     let c = &convs[idx];
-                    if c.pointer("/metadata/parentConversationId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    {
+                    if is_ls_child_conversation(c, Some(&summaries)) {
                         continue;
                     }
                     let tags: Vec<String> = c
@@ -1183,15 +1156,11 @@ impl CockpitStore {
                 .get(pid)
                 .is_some_and(|ov| ov.lifecycle == "active");
             let vis_top = if is_active_proj && !cur_archived {
+                let summaries = load_summary_meta_map(&summaries_db_path());
                 list_ls_conversations_paged(&ls_addr, &csrf, Some(pid), false, 1)
                     .unwrap_or_default()
                     .iter()
-                    .filter(|c| {
-                        c.pointer("/metadata/parentConversationId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                    })
+                    .filter(|c| !is_ls_child_conversation(c, Some(&summaries)))
                     .count()
             } else {
                 0

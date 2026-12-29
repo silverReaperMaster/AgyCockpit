@@ -87,6 +87,7 @@ struct BarUiInner {
     drag: Option<DragState>,
     drawer: TodoDrawerState,
     selected_active_chat: Option<String>,
+    expanded_active_children: Vec<String>,
     ask_ui: Option<AskCardUiState>,
     minimized: bool,
     user_hidden: bool,
@@ -117,6 +118,7 @@ static BAR_UI: Mutex<BarUiInner> = Mutex::new(BarUiInner {
         active_window_dropdown_open: false,
     },
     selected_active_chat: None,
+    expanded_active_children: Vec::new(),
     ask_ui: None,
     minimized: false,
     user_hidden: false,
@@ -538,6 +540,7 @@ fn compute_target_window_height(
     st: &HudRuntimeState,
     minimized: bool,
     drawer: TodoDrawerState,
+    expanded_active_children: &[String],
     ask_ui: &AskCardUiState,
     bar_w: i32,
 ) -> i32 {
@@ -554,6 +557,7 @@ fn compute_target_window_height(
             base + compute_active_chats_drawer_height(
                 &st.active_chats,
                 &st.unread_chats,
+                expanded_active_children,
                 drawer.active_window_dropdown_open,
             )
         }
@@ -629,7 +633,14 @@ fn sync_geometry_and_visibility(hwnd: HWND, interactive: bool) {
             dpi,
         )
     };
-    let target_h = compute_target_window_height(&st, ui.minimized, ui.drawer, &ask_ui, target_w);
+    let target_h = compute_target_window_height(
+        &st,
+        ui.minimized,
+        ui.drawer,
+        &ui.expanded_active_children,
+        &ask_ui,
+        target_w,
+    );
     drop(st);
 
     let target_px_w = scale_px(target_w, dpi);
@@ -710,7 +721,7 @@ unsafe fn paint_hud(hwnd: HWND) {
         bottom: unscale_px(phys_h as i32, dpi).max(1),
     };
 
-    let (state_snap, hover_idx, minimized, drawer, selected_active_chat, ask_ui) = {
+    let (state_snap, hover_idx, minimized, drawer, selected_active_chat, expanded_active_children, ask_ui) = {
         let Ok(ui) = BAR_UI.lock() else {
             unsafe {
                 EndPaint(hwnd, &ps);
@@ -728,6 +739,7 @@ unsafe fn paint_hud(hwnd: HWND) {
             ui.minimized,
             ui.drawer,
             ui.selected_active_chat.clone(),
+            ui.expanded_active_children.clone(),
             ui.ask_ui.clone().unwrap_or_default(),
         )
     };
@@ -749,6 +761,7 @@ unsafe fn paint_hud(hwnd: HWND) {
                         minimized,
                         drawer,
                         selected_active_chat.as_deref(),
+                        &expanded_active_children,
                         &ask_ui,
                         hover_idx,
                     )
@@ -817,7 +830,13 @@ fn scroll_hud_by(hwnd: HWND, delta_rows: i32) {
                 .shared
                 .as_ref()
                 .and_then(|s| s.lock().ok())
-                .map(|st| count_display_chat_rows(&st.active_chats, &st.unread_chats))
+                .map(|st| {
+                    count_display_chat_rows(
+                        &st.active_chats,
+                        &st.unread_chats,
+                        &ui.expanded_active_children,
+                    )
+                })
                 .unwrap_or(0);
             let max_scroll = total.saturating_sub(MAX_VISIBLE_ACTIVE_CHAT_ROWS);
             let cur = ui.drawer.active_chats_scroll.min(max_scroll) as i32;
@@ -926,6 +945,31 @@ fn dispatch_click(hwnd: HWND, x: i32, y: i32) {
                 }
             }
             request_paint(hwnd, true);
+        }
+        HudAction::ToggleActiveChatChildren(cid) => {
+            if let Ok(mut ui) = BAR_UI.lock() {
+                if let Some(pos) = ui.expanded_active_children.iter().position(|x| x == &cid) {
+                    ui.expanded_active_children.remove(pos);
+                } else {
+                    ui.expanded_active_children.push(cid);
+                }
+                let total = ui
+                    .shared
+                    .as_ref()
+                    .and_then(|s| s.lock().ok())
+                    .map(|st| {
+                        count_display_chat_rows(
+                            &st.active_chats,
+                            &st.unread_chats,
+                            &ui.expanded_active_children,
+                        )
+                    })
+                    .unwrap_or(0);
+                let max_scroll = total.saturating_sub(MAX_VISIBLE_ACTIVE_CHAT_ROWS);
+                ui.drawer.active_chats_scroll = ui.drawer.active_chats_scroll.min(max_scroll);
+                ui.hover_idx = None;
+            }
+            sync_geometry_and_visibility(hwnd, true);
         }
         HudAction::ScrollActiveChats(delta) => {
             scroll_hud_by(hwnd, delta);

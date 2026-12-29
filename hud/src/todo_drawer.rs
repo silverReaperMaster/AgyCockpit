@@ -49,6 +49,7 @@ pub enum HudAction {
     OpenUnreadChats,
     ToggleBurn10mDrawer,
     SelectActiveChat(String),
+    ToggleActiveChatChildren(String),
     ScrollActiveChats(i32),
     ToggleActiveWindowDropdown,
     SetActiveChatsWindow(u64),

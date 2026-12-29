@@ -457,6 +457,24 @@ pub struct HudUnreadChatRow {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HudActiveChildChatRow {
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub is_carbon: bool,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
+    pub last_turn_age_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HudActiveChatRow {
     #[serde(default)]
     pub conversation_id: String,
@@ -500,6 +518,10 @@ pub struct HudActiveChatRow {
     pub marked_as_unread: bool,
     #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
+    #[serde(default)]
+    pub running_child_count: usize,
+    #[serde(default)]
+    pub running_children: Vec<HudActiveChildChatRow>,
 }
 
 #[derive(Debug, Clone)]

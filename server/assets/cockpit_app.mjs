@@ -67,6 +67,7 @@ const state = {
   confirmClearDoneUntil: 0,
   undoDropItem: null,
   selectedActiveChatId: null,
+  expandedChildChats: {},
   openSections: { running: true, parked: false, burn: false },
   loading: true,
   busyKey: null,
@@ -536,13 +537,39 @@ function renderTokenBurnCard(burn) {
                           const selMark = isSelected ? '<span class="live-text bold" style="margin-right:3px;">▸</span>' : '';
                           const tags = `${selMark}${c.is_carbon ? '<span class="pill pill-warn" style="padding:0 4px;font-size:10px;">C</span> ' : ''}${c.is_running ? '<span class="live-text bold" style="font-size:10px;">● LIVE</span> ' : ''}`;
                           const evSuffix = c.events_10m && c.events_10m !== c.turns_10m ? ` (${c.events_10m}ev)` : '';
+                          const childCnt = Number(c.running_child_count || 0);
+                          const children = Array.isArray(c.running_children) ? c.running_children : [];
+                          const childrenOpen = childCnt > 0 && Boolean(state.expandedChildChats[c.conversation_id]);
+                          const childPill = childCnt > 0
+                            ? `<button class="btn btn-xs btn-ghost" style="padding:0 6px;border-color:rgba(56,189,248,0.55);color:#bae6fd;" data-toggle-chat-children="${esc(c.conversation_id)}" title="Show / hide running child subagents">${childrenOpen ? '▾' : '▸'} ${childCnt} child</button>`
+                            : '';
+                          const childList = childrenOpen && children.length > 0
+                            ? `<div class="stack" style="gap:2px;margin-top:4px;padding-left:12px;border-left:1px solid rgba(100,116,139,0.45);">
+                                ${children
+                                  .map(
+                                    (ch) => `
+                                  <div class="row-between muted-xs mono" style="gap:6px;">
+                                    <span class="truncate flex-1">↳ <b>${esc(ch.agent_name || 'child')}</b> ${esc(ch.label)}</span>
+                                    <span>${esc(ch.model || 'Pending')}</span>
+                                    <span class="live-text">RUN</span>
+                                  </div>`
+                                  )
+                                  .join('')}
+                              </div>`
+                            : '';
                           return `
-                        <div class="compact-row active-chat-row ${isSelected ? 'active-chat-selected' : ''}" data-select-active-chat="${esc(c.conversation_id)}" style="border-left: 2px solid ${rowBorder};">
-                          <div class="min-w-0 flex-1">
-                            <div class="compact-title truncate">${tags}${esc(c.label)}</div>
-                            <div class="muted-xs mono">${esc(c.model)}${c.is_running ? ' • LIVE' : ''} • ${c.turns_10m}t${evSuffix} in ${winLabel} • ${ageLabel}</div>
+                        <div class="compact-row active-chat-row ${isSelected ? 'active-chat-selected' : ''}" data-select-active-chat="${esc(c.conversation_id)}" style="border-left: 2px solid ${rowBorder};flex-direction:column;align-items:stretch;">
+                          <div class="row-between" style="gap:6px;width:100%;">
+                            <div class="min-w-0 flex-1">
+                              <div class="compact-title truncate">${tags}${esc(c.label)}</div>
+                              <div class="muted-xs mono">${esc(c.model)}${c.is_running ? ' • LIVE' : ''} • ${c.turns_10m}t${evSuffix} in ${winLabel} • ${ageLabel}</div>
+                            </div>
+                            <div class="btn-group">
+                              ${childPill}
+                              <button class="btn btn-xs btn-ghost" data-copy-conv="${esc(c.conversation_id)}" data-copy-title="${esc(c.label)}" title="Copy conversation:// link">🔗</button>
+                            </div>
                           </div>
-                          <button class="btn btn-xs btn-ghost" data-copy-conv="${esc(c.conversation_id)}" data-copy-title="${esc(c.label)}" title="Copy conversation:// link">🔗</button>
+                          ${childList}
                         </div>`;
                         })
                         .join('')}
@@ -1141,6 +1168,15 @@ function render() {
       const cid = b.getAttribute('data-copy-conv');
       const t = b.getAttribute('data-copy-title');
       copyText(`[${t}](conversation://${cid})`, t);
+    });
+  });
+  root.querySelectorAll('[data-toggle-chat-children]').forEach((b) => {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const cid = b.getAttribute('data-toggle-chat-children');
+      if (!cid) return;
+      state.expandedChildChats[cid] = !state.expandedChildChats[cid];
+      render();
     });
   });
   root.querySelectorAll('[data-select-active-chat]').forEach((row) => {

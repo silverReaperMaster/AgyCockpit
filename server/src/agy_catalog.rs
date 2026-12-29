@@ -25,7 +25,7 @@ use crate::agy_radar_parse::{
 use crate::agy_todos::{
     ActiveSidetrackSource, CockpitTodosSnapshot, load_todos_snapshot_with_cap,
 };
-use crate::agy_token_burn::TokenBurnSnapshot;
+use crate::agy_token_burn::{TokenBurnSnapshot, is_ls_child_conversation, load_summary_meta_map};
 use crate::store::CockpitStore;
 
 /// Single project card across all `~/.gemini/config/projects/*.json` workspaces.
@@ -158,7 +158,7 @@ fn load_summaries_agg() -> (HashMap<String, SummaryAgg>, usize) {
     let Ok(mut stmt) = conn.prepare(
         "SELECT conversation_id, title, last_modified_time, project_id
          FROM conversation_summaries
-         WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(nesting_depth, 0) = 0
+         WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(nesting_depth, 0) = 0 AND COALESCE(agent_name, '') = ''
          ORDER BY last_modified_time DESC",
     ) else {
         return (HashMap::new(), 0);
@@ -325,6 +325,7 @@ impl CockpitStore {
         let mut asks = self.list_cockpit_asks(false)?;
         let overrides = self.load_cockpit_project_overrides()?;
         let (summary_agg, total_chats_indexed) = load_summaries_agg();
+        let summaries = load_summary_meta_map(&summaries_db_path());
         let disk_projects = discover_disk_projects();
         let disk_map: HashMap<String, (String, String, bool)> = disk_projects
             .iter()
@@ -356,7 +357,7 @@ impl CockpitStore {
         let mut waiting_by_proj: HashMap<String, usize> = HashMap::new();
 
         for c in &visible_convs {
-            if c.pointer("/metadata/parentConversationId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            if is_ls_child_conversation(c, Some(&summaries)) {
                 continue;
             }
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -641,7 +642,7 @@ impl CockpitStore {
                     "SELECT s.conversation_id, s.project_id, s.title, s.preview, s.step_count, s.last_modified_time, MAX(CAST(f.archived AS INTEGER))
                      FROM conversations_fts f
                      JOIN conversation_summaries s ON s.conversation_id = f.conversation_id
-                     WHERE conversations_fts MATCH ?1 AND COALESCE(s.parent_conversation_id, '') = '' AND COALESCE(s.nesting_depth, 0) = 0
+                     WHERE conversations_fts MATCH ?1 AND COALESCE(s.parent_conversation_id, '') = '' AND COALESCE(s.nesting_depth, 0) = 0 AND COALESCE(s.agent_name, '') = ''
                      GROUP BY s.conversation_id
                      ORDER BY s.last_modified_time DESC LIMIT 35",
                 ) && let Ok(rows) = stmt.query_map(params![fts_expr], |r| {
@@ -670,7 +671,7 @@ impl CockpitStore {
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT conversation_id, project_id, title, preview, step_count, last_modified_time
                      FROM conversation_summaries
-                     WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(nesting_depth, 0) = 0
+                     WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(nesting_depth, 0) = 0 AND COALESCE(agent_name, '') = ''
                        AND (LOWER(title) LIKE ?1 OR LOWER(preview) LIKE ?1)
                      ORDER BY last_modified_time DESC LIMIT 25",
                 ) && let Ok(rows) = stmt.query_map(params![like_pat], |r| {

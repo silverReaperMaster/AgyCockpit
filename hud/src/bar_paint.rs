@@ -1147,6 +1147,7 @@ pub fn paint_hud_frame(
     minimized: bool,
     drawer: TodoDrawerState,
     selected_active_chat: Option<&str>,
+    expanded_active_children: &[String],
     ask_ui: &AskCardUiState,
     hover_idx: Option<usize>,
 ) -> Vec<HudHitBox> {
@@ -1634,6 +1635,7 @@ pub fn paint_hud_frame(
                 drawer.active_chats_scroll,
                 drawer.active_window_dropdown_open,
                 selected_active_chat,
+                expanded_active_children,
                 hover_idx,
                 &mut new_hits,
             );

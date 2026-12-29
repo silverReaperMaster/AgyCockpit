@@ -42,6 +42,7 @@ pub fn tooltip_for_action(act: &HudAction) -> &'static str {
         HudAction::ClearDoneTodos => "Clear completed items (2-click confirm)",
         HudAction::LockFocusTodo(_, _) => "Lock as North-Star Focus Anchor",
         HudAction::SelectActiveChat(_) => "Select / highlight chat row",
+        HudAction::ToggleActiveChatChildren(_) => "Show / hide running child subagents",
         HudAction::ToggleActiveWindowDropdown => "Switch Active Chats window (10m / 1h / 4h)",
         HudAction::SetActiveChatsWindow(_) => "Set Active Chats display window",
         HudAction::SetTodoFilter(_) => "Filter todo list",

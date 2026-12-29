@@ -40,6 +40,10 @@ pub struct DrawerChatRow<'a> {
     pub is_unread: bool,
     pub marked_as_unread: bool,
     pub is_outside_window_unread: bool,
+    pub running_child_count: usize,
+    pub children_expanded: bool,
+    pub is_child_subrow: bool,
+    pub agent_name: &'a str,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -49,47 +53,96 @@ fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn push_parent_with_optional_children<'a>(
+    out: &mut Vec<DrawerChatRow<'a>>,
+    parent: &'a HudActiveChatRow,
+    expanded_children_parents: &[String],
+) {
+    let is_expanded = parent.running_child_count > 0
+        && !parent.running_children.is_empty()
+        && expanded_children_parents
+            .iter()
+            .any(|id| id == &parent.conversation_id);
+    out.push(DrawerChatRow {
+        conversation_id: &parent.conversation_id,
+        project_id: &parent.project_id,
+        project_name: &parent.project_name,
+        spine_hex: &parent.spine_hex,
+        label: &parent.label,
+        model: &parent.model,
+        last_turn_age_secs: parent.last_turn_age_secs,
+        is_carbon: parent.is_carbon,
+        is_running: parent.is_running,
+        recently_renamed: parent.recently_renamed,
+        cache_hit_pct: parent.cache_hit_pct,
+        is_bloated: parent.is_bloated,
+        is_cold_cache: parent.is_cold_cache,
+        is_unread: parent.is_unread,
+        marked_as_unread: parent.marked_as_unread,
+        is_outside_window_unread: false,
+        running_child_count: parent.running_child_count,
+        children_expanded: is_expanded,
+        is_child_subrow: false,
+        agent_name: "",
+    });
+    if is_expanded {
+        for ch in &parent.running_children {
+            out.push(DrawerChatRow {
+                conversation_id: &ch.conversation_id,
+                project_id: &parent.project_id,
+                project_name: &parent.project_name,
+                spine_hex: &parent.spine_hex,
+                label: &ch.label,
+                model: &ch.model,
+                last_turn_age_secs: ch.last_turn_age_secs,
+                is_carbon: ch.is_carbon,
+                is_running: ch.is_running,
+                recently_renamed: false,
+                cache_hit_pct: 0.0,
+                is_bloated: false,
+                is_cold_cache: false,
+                is_unread: false,
+                marked_as_unread: false,
+                is_outside_window_unread: false,
+                running_child_count: 0,
+                children_expanded: false,
+                is_child_subrow: true,
+                agent_name: if ch.agent_name.trim().is_empty() {
+                    "child"
+                } else {
+                    ch.agent_name.trim()
+                },
+            });
+        }
+    }
+}
+
 pub fn build_display_chat_rows<'a>(
     active_chats: &'a [HudActiveChatRow],
     unread_chats: &'a [HudUnreadChatRow],
+    expanded_children_parents: &[String],
 ) -> Vec<DrawerChatRow<'a>> {
     let now_ms = current_epoch_ms();
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(active_chats.len());
     let mut out: Vec<DrawerChatRow<'a>> = Vec::with_capacity(active_chats.len() + unread_chats.len());
 
-    let mut active_unread: Vec<DrawerChatRow<'a>> = Vec::new();
-    let mut active_read: Vec<DrawerChatRow<'a>> = Vec::new();
+    let mut active_unread: Vec<&'a HudActiveChatRow> = Vec::new();
+    let mut active_read: Vec<&'a HudActiveChatRow> = Vec::new();
 
     for c in active_chats {
         seen.insert(c.conversation_id.as_str());
-        let row = DrawerChatRow {
-            conversation_id: &c.conversation_id,
-            project_id: &c.project_id,
-            project_name: &c.project_name,
-            spine_hex: &c.spine_hex,
-            label: &c.label,
-            model: &c.model,
-            last_turn_age_secs: c.last_turn_age_secs,
-            is_carbon: c.is_carbon,
-            is_running: c.is_running,
-            recently_renamed: c.recently_renamed,
-            cache_hit_pct: c.cache_hit_pct,
-            is_bloated: c.is_bloated,
-            is_cold_cache: c.is_cold_cache,
-            is_unread: c.is_unread,
-            marked_as_unread: c.marked_as_unread,
-            is_outside_window_unread: false,
-        };
-        if row.is_unread {
-            active_unread.push(row);
+        if c.is_unread {
+            active_unread.push(c);
         } else {
-            active_read.push(row);
+            active_read.push(c);
         }
     }
 
     // Surface all unread rows at the very top of the drawer (active-window unread first, then older unread)
     // so clicking `[N Unread]` in the HUD bar always reveals every unread thread at Row #1 without scrolling.
-    out.extend(active_unread);
+    for c in active_unread {
+        push_parent_with_optional_children(&mut out, c, expanded_children_parents);
+    }
 
     for u in unread_chats {
         if !u.is_unread || seen.contains(u.conversation_id.as_str()) {
@@ -117,26 +170,42 @@ pub fn build_display_chat_rows<'a>(
             is_unread: true,
             marked_as_unread: u.marked_as_unread,
             is_outside_window_unread: true,
+            running_child_count: 0,
+            children_expanded: false,
+            is_child_subrow: false,
+            agent_name: "",
         });
     }
 
-    out.extend(active_read);
+    for c in active_read {
+        push_parent_with_optional_children(&mut out, c, expanded_children_parents);
+    }
     out
 }
 
 pub fn count_display_chat_rows(
     active_chats: &[HudActiveChatRow],
     unread_chats: &[HudUnreadChatRow],
+    expanded_children_parents: &[String],
 ) -> usize {
     let mut seen: HashSet<&str> = HashSet::with_capacity(active_chats.len());
+    let mut expanded_child_rows = 0usize;
     for c in active_chats {
         seen.insert(c.conversation_id.as_str());
+        if c.running_child_count > 0
+            && !c.running_children.is_empty()
+            && expanded_children_parents
+                .iter()
+                .any(|id| id == &c.conversation_id)
+        {
+            expanded_child_rows += c.running_children.len();
+        }
     }
     let extra = unread_chats
         .iter()
         .filter(|u| u.is_unread && !seen.contains(u.conversation_id.as_str()))
         .count();
-    active_chats.len() + extra
+    active_chats.len() + extra + expanded_child_rows
 }
 
 pub fn preset_short_label(mins: u64) -> &'static str {
@@ -166,9 +235,10 @@ fn preset_empty_label(mins: u64) -> &'static str {
 pub fn compute_active_chats_drawer_height(
     chats: &[HudActiveChatRow],
     unread_chats: &[HudUnreadChatRow],
+    expanded_children_parents: &[String],
     dropdown_open: bool,
 ) -> i32 {
-    let row_cnt = count_display_chat_rows(chats, unread_chats);
+    let row_cnt = count_display_chat_rows(chats, unread_chats, expanded_children_parents);
     let vis_rows = row_cnt.clamp(1, MAX_VISIBLE_ACTIVE_CHAT_ROWS) as i32;
     let normal = ACTIVE_CHATS_HEADER_H + vis_rows * ACTIVE_CHATS_ROW_H + ACTIVE_CHATS_BOTTOM_PAD;
     if dropdown_open {
@@ -209,6 +279,8 @@ fn short_model_label(model: &str, is_carbon: bool) -> String {
         "Flash".to_string()
     } else if low.contains("pro") {
         "Pro".to_string()
+    } else if low.starts_with("pending") {
+        "Pending".to_string()
     } else if model.trim().is_empty() {
         "Model".to_string()
     } else {
@@ -266,6 +338,7 @@ pub fn paint_active_chats_drawer(
     scroll: usize,
     dropdown_open: bool,
     selected_chat_id: Option<&str>,
+    expanded_children_parents: &[String],
     hover_idx: Option<usize>,
     hits: &mut Vec<HudHitBox>,
 ) {
@@ -279,7 +352,7 @@ pub fn paint_active_chats_drawer(
         1.0,
     );
 
-    let display_rows = build_display_chat_rows(chats, unread_chats);
+    let display_rows = build_display_chat_rows(chats, unread_chats, expanded_children_parents);
     let hdr_y1 = y_top + 5;
     let hdr_y2 = y_top + 29;
     let total = display_rows.len();
@@ -502,6 +575,136 @@ pub fn paint_active_chats_drawer(
             let ry1 = rows_top + (idx as i32) * ACTIVE_CHATS_ROW_H;
             let ry2 = ry1 + ACTIVE_CHATS_ROW_H - 2;
 
+            if chat.is_child_subrow {
+                let sub_rc = RECT {
+                    left: ox + 26,
+                    top: ry1 + 1,
+                    right: ox + width - 10,
+                    bottom: ry2 - 1,
+                };
+                let idx_sub = hits.len();
+                let sub_hov = hover_idx == Some(idx_sub);
+                let selected = selected_chat_id == Some(chat.conversation_id);
+                let mid_y = ((ry1 + ry2) as f32) * 0.5;
+                canvas.draw_line(
+                    (ox + 16) as f32 + 0.5,
+                    ry1 as f32,
+                    (ox + 16) as f32 + 0.5,
+                    ry2 as f32,
+                    Rgba::from_u8(100, 116, 139, 0.45),
+                    1.0,
+                );
+                canvas.draw_line(
+                    (ox + 16) as f32 + 0.5,
+                    mid_y,
+                    (ox + 25) as f32,
+                    mid_y,
+                    Rgba::from_u8(100, 116, 139, 0.45),
+                    1.0,
+                );
+                let sub_bg = if selected {
+                    Rgba::from_u8(20, 46, 78, 0.85)
+                } else if sub_hov {
+                    Rgba::from_u8(22, 34, 54, 0.78)
+                } else {
+                    Rgba::from_u8(12, 19, 31, 0.58)
+                };
+                canvas.fill_rounded_rect(sub_rc, 5.0, sub_bg);
+                if selected {
+                    canvas.stroke_rounded_rect(
+                        sub_rc,
+                        5.0,
+                        Rgba::from_u8(56, 189, 248, 0.85),
+                        1.0,
+                    );
+                }
+                let dot_col = if chat.is_running {
+                    Rgba::from_u8(74, 222, 128, 0.92)
+                } else {
+                    Rgba::from_u8(148, 163, 184, 0.65)
+                };
+                canvas.draw_glow_dot((ox + 36) as f32, mid_y, 2.5, dot_col);
+
+                let mut rrow = FlexRowRight::new(ox + width - 16, ry1 + 4, ry2 - 4, 6);
+                let rc_state = rrow.take(62);
+                if chat.is_running {
+                    canvas.draw_badge_pill(
+                        rc_state,
+                        "RUN",
+                        Rgba::from_u8(16, 48, 34, 0.88),
+                        Rgba::from_u8(34, 197, 94, 0.80),
+                        Rgba::from_u8(134, 239, 172, 0.98),
+                        TextStyle::Small,
+                    );
+                } else {
+                    let age_lbl = format_age_short(chat.last_turn_age_secs);
+                    canvas.draw_badge_pill(
+                        rc_state,
+                        &age_lbl,
+                        Rgba::from_u8(20, 28, 44, 0.76),
+                        Rgba::from_u8(71, 85, 105, 0.50),
+                        Rgba::from_u8(148, 163, 184, 0.90),
+                        TextStyle::Small,
+                    );
+                }
+                let model_lbl = short_model_label(chat.model, chat.is_carbon);
+                let rc_model = rrow.take(66);
+                let (m_bg, m_brd, m_fg) = if chat.is_carbon {
+                    (
+                        Rgba::from_u8(54, 38, 14, 0.86),
+                        Rgba::from_u8(245, 158, 11, 0.75),
+                        Rgba::from_u8(253, 230, 138, 0.96),
+                    )
+                } else {
+                    (
+                        Rgba::from_u8(16, 36, 60, 0.84),
+                        Rgba::from_u8(56, 189, 248, 0.60),
+                        Rgba::from_u8(186, 230, 253, 0.96),
+                    )
+                };
+                canvas.draw_badge_pill(rc_model, &model_lbl, m_bg, m_brd, m_fg, TextStyle::Small);
+
+                hits.push(HudHitBox {
+                    rect: sub_rc,
+                    action: HudAction::SelectActiveChat(chat.conversation_id.to_string()),
+                });
+
+                let agent_lbl = format!("↳ {}", chat.agent_name);
+                canvas.draw_text(
+                    RECT {
+                        left: ox + 45,
+                        top: ry1,
+                        right: ox + 158,
+                        bottom: ry2,
+                    },
+                    &agent_lbl,
+                    TextStyle::Small,
+                    Rgba::from_u8(148, 163, 184, 0.90),
+                    TextAlign::Left,
+                    TextVAlign::Center,
+                    false,
+                    true,
+                );
+
+                let clean_child_title = strip_leading_color_emoji(chat.label);
+                canvas.draw_text(
+                    RECT {
+                        left: ox + 164,
+                        top: ry1,
+                        right: rrow.remaining_right() - 8,
+                        bottom: ry2,
+                    },
+                    clean_child_title,
+                    TextStyle::Small,
+                    Rgba::from_u8(203, 213, 225, 0.88),
+                    TextAlign::Left,
+                    TextVAlign::Center,
+                    false,
+                    true,
+                );
+                continue;
+            }
+
             let row_rc = RECT {
                 left: ox + 10,
                 top: ry1,
@@ -509,11 +712,9 @@ pub fn paint_active_chats_drawer(
                 bottom: ry2,
             };
             let idx_row_base = hits.len();
-            let hovered = if chat.is_bloated {
-                hover_idx == Some(idx_row_base + 1)
-            } else {
-                hover_idx == Some(idx_row_base)
-            };
+            let has_child_btn = chat.running_child_count > 0;
+            let nested_btns = usize::from(has_child_btn) + usize::from(chat.is_bloated);
+            let hovered = hover_idx == Some(idx_row_base + nested_btns);
             let selected = selected_chat_id == Some(chat.conversation_id);
             let is_main = has_main && is_main_project_row(chat, main_project_id, main_project_name);
             let is_off_main = has_main && !is_main;
@@ -656,7 +857,48 @@ pub fn paint_active_chats_drawer(
                     TextStyle::Small,
                 );
             }
-            // Push full-row selection AFTER nested `/compact` pill so first-match hit testing hits `/compact` first.
+
+            if has_child_btn {
+                let n = chat.running_child_count;
+                let pill_w = if n >= 100 {
+                    84
+                } else if n >= 10 {
+                    76
+                } else {
+                    70
+                };
+                let rc_child = rrow.take(pill_w);
+                let idx_child = hits.len();
+                hits.push(HudHitBox {
+                    rect: rc_child,
+                    action: HudAction::ToggleActiveChatChildren(chat.conversation_id.to_string()),
+                });
+                let child_hov = hover_idx == Some(idx_child);
+                let child_lbl = format!(
+                    "{} {} child",
+                    if chat.children_expanded { "▾" } else { "▸" },
+                    n
+                );
+                canvas.draw_pill_btn(
+                    rc_child,
+                    &child_lbl,
+                    if chat.children_expanded {
+                        Rgba::from_u8(23, 56, 94, 0.96)
+                    } else if child_hov {
+                        Rgba::from_u8(30, 48, 76, 0.94)
+                    } else {
+                        Rgba::from_u8(16, 36, 62, 0.90)
+                    },
+                    if chat.children_expanded || child_hov {
+                        Rgba::from_u8(125, 211, 252, 0.96)
+                    } else {
+                        Rgba::from_u8(56, 189, 248, 0.78)
+                    },
+                    Rgba::from_u8(224, 242, 254, 1.0),
+                    TextStyle::Bold,
+                );
+            }
+            // Push full-row selection AFTER nested buttons so first-match hit testing hits them first.
             hits.push(HudHitBox {
                 rect: row_rc,
                 action: HudAction::SelectActiveChat(chat.conversation_id.to_string()),
@@ -828,7 +1070,7 @@ mod tests {
         assert_eq!(preset_short_label(10), "10m");
         assert_eq!(preset_short_label(60), "1h");
         assert_eq!(preset_short_label(240), "4h");
-        assert!(compute_active_chats_drawer_height(&[], &[], true) >= 130);
+        assert!(compute_active_chats_drawer_height(&[], &[], &[], true) >= 130);
     }
 
     #[test]
@@ -858,8 +1100,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(super::count_display_chat_rows(&active, &unread), 3);
-        let rows = super::build_display_chat_rows(&active, &unread);
+        assert_eq!(super::count_display_chat_rows(&active, &unread, &[]), 3);
+        let rows = super::build_display_chat_rows(&active, &unread, &[]);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].conversation_id, "c1");
         assert!(rows[0].is_unread && !rows[0].is_outside_window_unread);
@@ -868,8 +1110,63 @@ mod tests {
         assert_eq!(rows[2].conversation_id, "c_read");
         assert!(!rows[2].is_unread);
         assert!(
-            compute_active_chats_drawer_height(&active, &unread, false)
-                > compute_active_chats_drawer_height(&active, &[], false)
+            compute_active_chats_drawer_height(&active, &unread, &[], false)
+                > compute_active_chats_drawer_height(&active, &[], &[], false)
         );
+    }
+
+    #[test]
+    fn running_children_stay_hidden_until_expanded_inline() {
+        use crate::sse_client::HudActiveChildChatRow;
+        let children: Vec<HudActiveChildChatRow> = (0..20)
+            .map(|i| HudActiveChildChatRow {
+                conversation_id: format!("ch-{i:02}"),
+                agent_name: "self".to_string(),
+                label: format!("Batch {i}"),
+                model: "Gemini 4 Neon (Medium)".to_string(),
+                is_running: true,
+                ..Default::default()
+            })
+            .collect();
+        let active = vec![super::HudActiveChatRow {
+            conversation_id: "parent-1".to_string(),
+            label: "48L Align Context".to_string(),
+            is_running: true,
+            running_child_count: 20,
+            running_children: children,
+            ..Default::default()
+        }];
+
+        // Collapsed by default -> only 1 parent row visible
+        assert_eq!(super::count_display_chat_rows(&active, &[], &[]), 1);
+        let collapsed = super::build_display_chat_rows(&active, &[], &[]);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].running_child_count, 20);
+        assert!(!collapsed[0].children_expanded);
+
+        // Expanded inline -> 1 parent + 20 indented child rows (height clamped to MAX_VISIBLE_ACTIVE_CHAT_ROWS)
+        let expanded_ids = vec!["parent-1".to_string()];
+        assert_eq!(super::count_display_chat_rows(&active, &[], &expanded_ids), 21);
+        let expanded = super::build_display_chat_rows(&active, &[], &expanded_ids);
+        assert_eq!(expanded.len(), 21);
+        assert!(expanded[0].children_expanded);
+        assert!(expanded[1].is_child_subrow);
+        assert_eq!(expanded[1].agent_name, "self");
+        assert_eq!(
+            compute_active_chats_drawer_height(&active, &[], &expanded_ids, false),
+            super::ACTIVE_CHATS_HEADER_H
+                + (super::MAX_VISIBLE_ACTIVE_CHAT_ROWS as i32) * super::ACTIVE_CHATS_ROW_H
+                + super::ACTIVE_CHATS_BOTTOM_PAD
+        );
+        assert_eq!(super::short_model_label("Pending", false), "Pending");
+
+        // When running_child_count drops to 0, children stay hidden even if parent id lingered in expanded list
+        let done = vec![super::HudActiveChatRow {
+            conversation_id: "parent-1".to_string(),
+            running_child_count: 0,
+            running_children: Vec::new(),
+            ..Default::default()
+        }];
+        assert_eq!(super::count_display_chat_rows(&done, &[], &expanded_ids), 1);
     }
 }

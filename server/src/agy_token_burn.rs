@@ -95,6 +95,21 @@ const MODEL_RATES: &[(&str, (f64, f64, f64), &str)] = &[
 const DEFAULT_RATE: (f64, f64, f64) = (3.00, 0.30, 15.00);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveChildChat {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    pub label: String,
+    pub model: String,
+    #[serde(default)]
+    pub is_carbon: bool,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
+    pub last_turn_age_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActiveCarbonChat {
     pub conversation_id: String,
     #[serde(default)]
@@ -137,6 +152,10 @@ pub struct ActiveCarbonChat {
     pub marked_as_unread: bool,
     #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
+    #[serde(default)]
+    pub running_child_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_children: Vec<ActiveChildChat>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -344,6 +363,95 @@ pub(crate) struct SummaryMeta {
     pub is_running: bool,
 }
 
+const MAX_RUNNING_CHILDREN_PER_PARENT: usize = 32;
+
+fn is_canonical_ascii_uuid(bytes: &[u8]) -> bool {
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Extracts parent/root UUID from `conversation_summaries.raw_summary` protobuf blob
+/// (field 5 `*$<uuid>` = direct parent, field 6 `2$<uuid>` = root/workflow parent).
+/// Ignores self-references where `root_conversation_id == conv_id`.
+pub(crate) fn extract_parent_uuid_from_raw_summary(conv_id: &str, raw_blob: &[u8]) -> Option<String> {
+    if raw_blob.len() < 38 {
+        return None;
+    }
+    let mut root_fallback: Option<String> = None;
+    for i in 0..=raw_blob.len() - 38 {
+        let tag = [raw_blob[i], raw_blob[i + 1]];
+        if tag != [0x2a, 0x24] && tag != [0x32, 0x24] {
+            continue;
+        }
+        let slice = &raw_blob[i + 2..i + 38];
+        if !is_canonical_ascii_uuid(slice) {
+            continue;
+        }
+        let Ok(cand) = std::str::from_utf8(slice) else {
+            continue;
+        };
+        if cand.eq_ignore_ascii_case(conv_id) {
+            continue;
+        }
+        if tag == [0x2a, 0x24] {
+            return Some(cand.to_string());
+        }
+        if root_fallback.is_none() {
+            root_fallback = Some(cand.to_string());
+        }
+    }
+    root_fallback
+}
+
+/// Returns true when a LanguageServer `ConversationService` JSON entry is a subagent or `run_workflow` child.
+pub(crate) fn is_ls_child_conversation(
+    c: &Value,
+    summaries: Option<&HashMap<String, SummaryMeta>>,
+) -> bool {
+    let cid = c.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if c.pointer("/metadata/parentConversationId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if c.pointer("/metadata/agentName")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if c.pointer("/metadata/subagentType")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(root_id) = c
+        .pointer("/metadata/rootConversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !cid.is_empty()
+        && !root_id.eq_ignore_ascii_case(cid)
+    {
+        return true;
+    }
+    if let Some(map) = summaries
+        && !cid.is_empty()
+        && map.get(cid).is_some_and(|m| m.is_child)
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMeta> {
     let mut map = HashMap::new();
     let Ok(conn) = Connection::open_with_flags(
@@ -354,9 +462,9 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
     };
     let _ = conn.busy_timeout(Duration::from_millis(600));
 
-    let loaded_12 = conn
+    let loaded_13 = conn
         .prepare(
-            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time, source, step_count
+            "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time, source, step_count, raw_summary
              FROM conversation_summaries",
         )
         .and_then(|mut stmt| {
@@ -374,11 +482,18 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                     r.get::<_, String>(9).unwrap_or_default(),
                     r.get::<_, String>(10).unwrap_or_default(),
                     r.get::<_, i64>(11).unwrap_or(0),
+                    r.get::<_, Vec<u8>>(12).unwrap_or_default(),
                 ))
             })?;
-            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw, source, step_count) in rows.flatten() {
-                let parent_clean = parent.trim().to_string();
-                let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+            for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw, source, step_count, raw_summary) in rows.flatten() {
+                let agent_clean = agent_name.trim().to_string();
+                let mut parent_clean = parent.trim().to_string();
+                if parent_clean.is_empty()
+                    && let Some(recovered) = extract_parent_uuid_from_raw_summary(&cid, &raw_summary)
+                {
+                    parent_clean = recovered;
+                }
+                let is_child = !parent_clean.is_empty() || !agent_clean.is_empty() || depth > 0 || killed != 0;
                 let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
                 let last_modified_ms = last_modified_ns.map(|ns| ns / 1_000_000);
                 let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
@@ -390,7 +505,7 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                         source,
                         step_count,
                         parent_conversation_id: parent_clean,
-                        agent_name: agent_name.trim().to_string(),
+                        agent_name: agent_clean,
                         raw_status: status,
                         last_modified_ns,
                         last_modified_ms,
@@ -403,6 +518,58 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
             Ok(())
         })
         .is_ok();
+
+    let loaded_12 = loaded_13
+        || conn
+            .prepare(
+                "SELECT conversation_id, title, parent_conversation_id, nesting_depth, status, not_fully_idle, killed, project_id, agent_name, last_modified_time, source, step_count
+                 FROM conversation_summaries",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        r.get::<_, String>(4).unwrap_or_default(),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                        r.get::<_, i64>(6).unwrap_or(0),
+                        r.get::<_, String>(7).unwrap_or_default(),
+                        r.get::<_, String>(8).unwrap_or_default(),
+                        r.get::<_, String>(9).unwrap_or_default(),
+                        r.get::<_, String>(10).unwrap_or_default(),
+                        r.get::<_, i64>(11).unwrap_or(0),
+                    ))
+                })?;
+                for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw, source, step_count) in rows.flatten() {
+                    let agent_clean = agent_name.trim().to_string();
+                    let parent_clean = parent.trim().to_string();
+                    let is_child = !parent_clean.is_empty() || !agent_clean.is_empty() || depth > 0 || killed != 0;
+                    let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
+                    let last_modified_ms = last_modified_ns.map(|ns| ns / 1_000_000);
+                    let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
+                    map.insert(
+                        cid,
+                        SummaryMeta {
+                            title,
+                            project_id,
+                            source,
+                            step_count,
+                            parent_conversation_id: parent_clean,
+                            agent_name: agent_clean,
+                            raw_status: status,
+                            last_modified_ns,
+                            last_modified_ms,
+                            is_child,
+                            archived: false,
+                            is_running,
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .is_ok();
 
     let loaded_10 = loaded_12
         || conn
@@ -426,8 +593,9 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                     ))
                 })?;
                 for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name, lmt_raw) in rows.flatten() {
+                    let agent_clean = agent_name.trim().to_string();
                     let parent_clean = parent.trim().to_string();
-                    let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                    let is_child = !parent_clean.is_empty() || !agent_clean.is_empty() || depth > 0 || killed != 0;
                     let last_modified_ns = parse_rfc3339_ns(&lmt_raw);
                     let last_modified_ms = last_modified_ns.map(|ns| ns / 1_000_000);
                     let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
@@ -439,7 +607,7 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                             source: String::new(),
                             step_count: 1,
                             parent_conversation_id: parent_clean,
-                            agent_name: agent_name.trim().to_string(),
+                            agent_name: agent_clean,
                             raw_status: status,
                             last_modified_ns,
                             last_modified_ms,
@@ -474,8 +642,9 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                     ))
                 })?;
                 for (cid, title, parent, depth, status, not_idle, killed, project_id, agent_name) in rows.flatten() {
+                    let agent_clean = agent_name.trim().to_string();
                     let parent_clean = parent.trim().to_string();
-                    let is_child = !parent_clean.is_empty() || depth > 0 || killed != 0;
+                    let is_child = !parent_clean.is_empty() || !agent_clean.is_empty() || depth > 0 || killed != 0;
                     let is_running = status == "CASCADE_RUN_STATUS_RUNNING" || not_idle != 0;
                     map.insert(
                         cid,
@@ -485,7 +654,7 @@ pub(crate) fn load_summary_meta_map(db_path: &Path) -> HashMap<String, SummaryMe
                             source: String::new(),
                             step_count: 1,
                             parent_conversation_id: parent_clean,
-                            agent_name: agent_name.trim().to_string(),
+                            agent_name: agent_clean,
                             raw_status: status,
                             last_modified_ns: None,
                             last_modified_ms: None,
@@ -717,6 +886,14 @@ impl TokenBurnCache {
                                 c.last_turn_age_secs / 60,
                             )
                         }))
+                    || prev
+                        .active_chats
+                        .iter()
+                        .map(|c| (c.running_child_count, &c.running_children))
+                        .ne(snap
+                            .active_chats
+                            .iter()
+                            .map(|c| (c.running_child_count, &c.running_children)))
             }
             None => true,
         };
@@ -999,6 +1176,16 @@ fn format_subagent_label(conv_id: &str, meta: Option<&SummaryMeta>, fallback_lab
     conv_id.chars().take(12).collect()
 }
 
+fn format_running_child_label(conv_id: &str, meta: Option<&SummaryMeta>, tr_label: &str) -> String {
+    if let Some(title) = meta.map(|m| m.title.trim()).filter(|s| !s.is_empty()) {
+        return title.to_string();
+    }
+    if !tr_label.trim().is_empty() {
+        return tr_label.trim().to_string();
+    }
+    format_subagent_label(conv_id, meta, "")
+}
+
 fn aggregate_snapshot(
     files: &HashMap<PathBuf, CachedTranscript>,
     summaries_meta: &HashMap<String, SummaryMeta>,
@@ -1031,8 +1218,12 @@ fn aggregate_snapshot(
     let mut by_conv_nd: HashMap<String, ConvAcc> = HashMap::new();
     let mut active_chats: Vec<ActiveCarbonChat> = Vec::new();
     let mut active_carbon_chats: Vec<ActiveCarbonChat> = Vec::new();
+    let mut seen_transcript_ids: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut seen_active_ids: HashSet<String> = HashSet::new();
+    let mut running_children_by_parent: HashMap<String, (u64, Vec<ActiveChildChat>)> = HashMap::new();
 
     for tr in files.values() {
+        seen_transcript_ids.insert(tr.conv_id.clone());
         let meta = summaries_meta.get(&tr.conv_id);
         let is_child = meta.is_some_and(|m| m.is_child);
         let is_archived = meta.is_some_and(|m| m.archived);
@@ -1140,7 +1331,36 @@ fn aggregate_snapshot(
             if ts >= t_5h { w_5h.add(t, Some(&tr.conv_id)); }
         }
 
-        let is_deleted = authoritative_meta && meta.is_none() && now.saturating_sub(last_activity_ms) > 15_000;
+        if is_child && !is_archived && is_running
+            && let Some(root_id) = resolve_root_parent_id(&tr.conv_id, summaries_meta)
+        {
+            let child_ts = last_activity_ms.max(
+                meta.and_then(|m| m.last_modified_ms)
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| ms as u64)
+                    .unwrap_or(0),
+            );
+            let child_age = if child_ts > 0 { now.saturating_sub(child_ts) / 1000 } else { 0 };
+            let entry = running_children_by_parent.entry(root_id.to_string()).or_default();
+            if child_ts > entry.0 {
+                entry.0 = child_ts;
+            }
+            entry.1.push(ActiveChildChat {
+                conversation_id: tr.conv_id.clone(),
+                agent_name: meta.map(|m| m.agent_name.clone()).unwrap_or_default(),
+                label: format_running_child_label(&tr.conv_id, meta, &tr.label),
+                model: if latest_model.is_empty() {
+                    "Pending".to_string()
+                } else {
+                    human_model_name(&latest_model)
+                },
+                is_carbon: latest_is_carbon,
+                is_running: true,
+                last_turn_age_secs: child_age,
+            });
+        }
+
+        let is_deleted = authoritative_meta && meta.is_none();
         let eligible = !is_child && !is_archived && !is_deleted;
         let in_active_view = eligible && (is_running || (last_activity_ms >= t_active_win && events_in_win > 0));
         let in_carbon_alarm = eligible && latest_is_carbon && (is_running || (last_activity_ms >= t_carbon_alarm && events_10m_strict > 0));
@@ -1163,7 +1383,7 @@ fn aggregate_snapshot(
                 project_name: String::new(),
                 spine_hex: String::new(),
                 label: display_label,
-                model: if latest_model.is_empty() { "Pending turn".to_string() } else { human_model_name(&latest_model) },
+                model: if latest_model.is_empty() { "Pending".to_string() } else { human_model_name(&latest_model) },
                 turns_10m: turns_in_win,
                 last_turn_age_secs: if last_activity_ms > 0 { now.saturating_sub(last_activity_ms) / 1000 } else { 0 },
                 events_10m: events_in_win,
@@ -1181,13 +1401,118 @@ fn aggregate_snapshot(
                 is_unread: false,
                 marked_as_unread: false,
                 last_user_view_time_ms: None,
+                running_child_count: 0,
+                running_children: Vec::new(),
             };
             if in_carbon_alarm {
                 active_carbon_chats.push(entry.clone());
             }
             if in_active_view {
+                seen_active_ids.insert(entry.conversation_id.clone());
                 active_chats.push(entry);
             }
+        }
+    }
+
+    // Also pick up brand-new running children present in conversation_summaries.db before their transcript.jsonl exists.
+    for (cid, meta) in summaries_meta {
+        if seen_transcript_ids.contains(cid) || !meta.is_child || meta.archived || !meta.is_running {
+            continue;
+        }
+        let Some(root_id) = resolve_root_parent_id(cid, summaries_meta) else {
+            continue;
+        };
+        let child_ts = meta
+            .last_modified_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms as u64)
+            .unwrap_or(0);
+        let child_age = if child_ts > 0 { now.saturating_sub(child_ts) / 1000 } else { 0 };
+        let entry = running_children_by_parent.entry(root_id.to_string()).or_default();
+        if child_ts > entry.0 {
+            entry.0 = child_ts;
+        }
+        entry.1.push(ActiveChildChat {
+            conversation_id: cid.clone(),
+            agent_name: meta.agent_name.clone(),
+            label: format_running_child_label(cid, Some(meta), ""),
+            model: "Pending".to_string(),
+            is_carbon: false,
+            is_running: true,
+            last_turn_age_secs: child_age,
+        });
+    }
+
+    // Sort & cap each parent's running children, then attach onto existing active_chats rows or synthesize missing parent rows.
+    for (root_id, (max_child_ts, mut children)) in running_children_by_parent {
+        if children.is_empty() {
+            continue;
+        }
+        children.sort_by(|a, b| {
+            a.last_turn_age_secs
+                .cmp(&b.last_turn_age_secs)
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+        let count = children.len();
+        children.truncate(MAX_RUNNING_CHILDREN_PER_PARENT);
+        if let Some(parent_row) = active_chats.iter_mut().find(|c| c.conversation_id == root_id) {
+            parent_row.is_running = true;
+            if max_child_ts > 0 {
+                let child_age = now.saturating_sub(max_child_ts) / 1000;
+                if child_age < parent_row.last_turn_age_secs {
+                    parent_row.last_turn_age_secs = child_age;
+                }
+            }
+            parent_row.running_child_count = count;
+            parent_row.running_children = children;
+        } else if !seen_active_ids.contains(&root_id) {
+            let pmeta = summaries_meta.get(&root_id);
+            if pmeta.is_some_and(|m| m.is_child || m.archived) {
+                continue;
+            }
+            if authoritative_meta && pmeta.is_none() {
+                continue;
+            }
+            let p_label = pmeta
+                .map(|m| m.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| root_id.chars().take(12).collect());
+            let p_ts = max_child_ts.max(
+                pmeta
+                    .and_then(|m| m.last_modified_ms)
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| ms as u64)
+                    .unwrap_or(0),
+            );
+            seen_active_ids.insert(root_id.clone());
+            active_chats.push(ActiveCarbonChat {
+                conversation_id: root_id,
+                project_id: pmeta.map(|m| m.project_id.clone()).unwrap_or_default(),
+                project_name: String::new(),
+                spine_hex: String::new(),
+                label: p_label,
+                model: "Pending".to_string(),
+                turns_10m: 0,
+                last_turn_age_secs: if p_ts > 0 { now.saturating_sub(p_ts) / 1000 } else { 0 },
+                events_10m: 0,
+                is_carbon: false,
+                is_running: true,
+                recently_renamed: false,
+                prev_label: String::new(),
+                total_turns: 0,
+                avg_context: 0,
+                cache_hit_pct: 0.0,
+                fresh_per_turn: 0,
+                is_high_tier: false,
+                is_bloated: false,
+                is_cold_cache: false,
+                is_unread: false,
+                marked_as_unread: false,
+                last_user_view_time_ms: None,
+                running_child_count: count,
+                running_children: children,
+            });
         }
     }
 
@@ -1832,6 +2157,101 @@ mod tests {
         assert_eq!(parent.subagents[1].label, "rust-systems-auditor");
         assert_eq!(parent.subagents[2].label, "browser");
         assert!((parent.share_pct - 100.0).abs() < 0.2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_workflow_parent_uuid_and_ignores_self_uuid_in_raw_summary() {
+        let parent_id = "d42b80e2-1056-4dcf-a775-a2a11ad32d66";
+        let child_id = "7af74bce-9930-41ce-87cc-c86aed7fca84";
+        let mut wf_blob = Vec::new();
+        wf_blob.extend_from_slice(b"prefix");
+        wf_blob.extend_from_slice(&[0x32, 0x24]); // field 6: 2$<parent_uuid>
+        wf_blob.extend_from_slice(parent_id.as_bytes());
+        wf_blob.extend_from_slice(b"suffix");
+        assert_eq!(
+            extract_parent_uuid_from_raw_summary(child_id, &wf_blob).as_deref(),
+            Some(parent_id)
+        );
+
+        let mut direct_blob = wf_blob.clone();
+        let direct_parent = "11111111-2222-3333-4444-555555555555";
+        direct_blob.extend_from_slice(&[0x2a, 0x24]); // field 5: *$<direct_parent>
+        direct_blob.extend_from_slice(direct_parent.as_bytes());
+        assert_eq!(
+            extract_parent_uuid_from_raw_summary(child_id, &direct_blob).as_deref(),
+            Some(direct_parent)
+        );
+
+        let mut top_blob = Vec::new();
+        top_blob.extend_from_slice(&[0x32, 0x24]);
+        top_blob.extend_from_slice(parent_id.as_bytes());
+        assert_eq!(extract_parent_uuid_from_raw_summary(parent_id, &top_blob), None);
+    }
+
+    #[test]
+    fn folds_twenty_running_workflow_children_into_parent_and_clears_when_idle() {
+        let tmp = std::env::temp_dir().join(format!("agy_burn_fold_{}", now_ms()));
+        let now = parse_rfc3339_ms("2026-12-29T17:35:00Z").unwrap();
+        let parent_id = "d42b80e2-1056-4dcf-a775-a2a11ad32d66";
+
+        write_chat(
+            &tmp,
+            parent_id,
+            "{\"model\":\"gemini-4-neon-medium\",\"input_tokens\":2000,\"cache_read_tokens\":10000,\"output_tokens\":200,\"created_at\":\"2026-12-29T17:34:00Z\"}\n",
+        );
+
+        let mut meta = HashMap::new();
+        meta.insert(
+            parent_id.to_string(),
+            SummaryMeta {
+                title: "48L Align Context".to_string(),
+                is_running: false,
+                ..SummaryMeta::default()
+            },
+        );
+
+        for i in 0..20 {
+            let cid = format!("child-{i:02}-0000-0000-0000-000000000000");
+            write_chat(
+                &tmp,
+                &cid,
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Do NOT call any file tools</USER_REQUEST>\"}\n{\"model\":\"gemini-4-carbon-medium\",\"input_tokens\":1000,\"cache_read_tokens\":0,\"output_tokens\":100,\"created_at\":\"2026-12-29T17:34:30Z\"}\n",
+            );
+            meta.insert(
+                cid,
+                SummaryMeta {
+                    parent_conversation_id: parent_id.to_string(),
+                    agent_name: "self".to_string(),
+                    is_child: true,
+                    is_running: true,
+                    ..SummaryMeta::default()
+                },
+            );
+        }
+
+        let cache = TokenBurnCache::new();
+        let (snap_run, _) = cache.refresh_from_dir(&tmp, &meta, now, 2, 10, true);
+        assert_eq!(snap_run.active_chats.len(), 1, "20 children must fold inside parent");
+        assert_eq!(snap_run.guardrail.active_carbon_count, 0, "children must not trip top-level Carbon cap");
+        let p = &snap_run.active_chats[0];
+        assert_eq!(p.conversation_id, parent_id);
+        assert!(p.is_running);
+        assert_eq!(p.running_child_count, 20);
+        assert_eq!(p.running_children.len(), 20);
+        assert_eq!(p.running_children[0].label, "Do NOT call any file tools");
+
+        for (cid, m) in meta.iter_mut() {
+            if cid != parent_id {
+                m.is_running = false;
+            }
+        }
+        let (snap_idle, changed) = cache.refresh_from_dir(&tmp, &meta, now, 2, 10, true);
+        assert!(changed);
+        assert_eq!(snap_idle.active_chats.len(), 1);
+        assert_eq!(snap_idle.active_chats[0].running_child_count, 0);
+        assert!(snap_idle.active_chats[0].running_children.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
