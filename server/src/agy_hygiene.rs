@@ -33,7 +33,7 @@ pub const AUTO_SINK_DONE_HOURS: f64 = 5.0; // > 5h untouched Stage-1 DONE auto-s
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetChatStatusRequest {
     pub conversation_id: String,
-    /// `"work" | "plan" | "chat" | "todo" | "hold" | "info" | "done" | "closed"`
+    /// `"work" | "plan" | "wait" | "chat" | "todo" | "hold" | "info" | "done" | "closed"`
     pub status: String,
     #[serde(default)]
     pub topic: String,
@@ -46,8 +46,26 @@ pub struct SetChatStatusRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThreadMutationRequest {
     pub conversation_id: String,
-    /// `"toggle_pin" | "hold" | "todo" | "info" | "done" | "close" | "work" | "plan" | "archive" | "unarchive"`
+    /// `"toggle_pin" | "hold" | "todo" | "info" | "done" | "close" | "work" | "plan" | "wait" | "archive" | "unarchive"`
     pub action: String,
+}
+
+fn infer_wait_from_mode(old_title: &str, tags: &[String]) -> &'static str {
+    if tags.iter().any(|t| t == "wait_from:work") {
+        return "work";
+    }
+    if tags.iter().any(|t| t == "wait_from:plan") {
+        return "plan";
+    }
+    if tags.iter().any(|t| t == "wait_from:chat") {
+        return "chat";
+    }
+    match parse_title_parts(old_title, tags).0.as_str() {
+        "WORK" => "work",
+        "PLAN" => "plan",
+        "CHAT" => "chat",
+        _ => "plan",
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -229,10 +247,14 @@ impl CockpitStore {
                     )
                 }
             }
-            mode @ ("done" | "hold" | "todo" | "info" | "work" | "plan") => {
+            mode @ ("done" | "hold" | "todo" | "info" | "work" | "plan" | "wait") => {
                 let code = mode.to_ascii_uppercase();
-                tags.retain(|t| !t.starts_with("status:"));
+                let prev_mode = infer_wait_from_mode(raw_title, &tags);
+                tags.retain(|t| !t.starts_with("status:") && !t.starts_with("wait_from:"));
                 tags.push(format!("status:{mode}"));
+                if mode == "wait" {
+                    tags.push(format!("wait_from:{prev_mode}"));
+                }
                 let new_title = format!("{proj_icon} {} {topic}", status_badge_for(&code));
                 (
                     json!({ "title": new_title, "tags": tags, "archived": false }),
@@ -1074,6 +1096,7 @@ impl CockpitStore {
         let badge_code = match status_norm.as_str() {
             "work" => "WORK",
             "plan" => "PLAN",
+            "wait" => "WAIT",
             "chat" => "CHAT",
             "todo" => "TODO",
             "hold" => "HOLD",
@@ -1082,7 +1105,7 @@ impl CockpitStore {
             "closed" => "DONE",
             other => {
                 return Err(format!(
-                    "Invalid status '{other}' (expected work|plan|chat|todo|hold|info|done|closed)"
+                    "Invalid status '{other}' (expected work|plan|wait|chat|todo|hold|info|done|closed)"
                 ));
             }
         };
@@ -1126,10 +1149,14 @@ impl CockpitStore {
             topic.trim().to_string()
         };
 
+        let prev_mode = infer_wait_from_mode(&old_title, &tags);
         let had_keep = tags.iter().any(|t| t == "keep");
         let is_keep = req.keep.unwrap_or(had_keep);
-        tags.retain(|t| !t.starts_with("status:") && t != "keep");
+        tags.retain(|t| !t.starts_with("status:") && !t.starts_with("wait_from:") && t != "keep");
         tags.push(format!("status:{status_norm}"));
+        if status_norm == "wait" {
+            tags.push(format!("wait_from:{prev_mode}"));
+        }
         if is_keep {
             tags.push("keep".to_string());
         }
@@ -1204,6 +1231,59 @@ impl CockpitStore {
             "archived": archive,
             "renamed": renamed,
         }))
+    }
+
+    /// Auto-restores a `status:wait` / `[WAIT]` conversation back to its prior `wait_from:<mode>`
+    /// (defaulting to `"plan"`) when the user sends a new reply (`PreInvocation` / `PostToolUse`).
+    pub fn clear_wait_status_if_present(&self, conversation_id: &str) -> Result<bool, String> {
+        let cid = conversation_id.trim();
+        if cid.is_empty() {
+            return Ok(false);
+        }
+        let ann = self
+            .annotations
+            .get_for_id(&crate::agy_annotations::annotations_dir_path(), cid);
+        if ann.file_exists && !ann.is_wait_tagged {
+            return Ok(false);
+        }
+        let Some((ls_addr, csrf)) = self.resolve_ls_creds() else {
+            return Ok(false);
+        };
+        let conv = call_conversation_service(
+            &ls_addr,
+            &csrf,
+            "GetConversation",
+            &json!({ "conversationId": cid }),
+            1200,
+        )?;
+        let tags: Vec<String> = conv
+            .pointer("/annotations/tags")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let raw_title = conv
+            .pointer("/annotations/title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_waiting = tags.iter().any(|t| t == "status:wait") || raw_title.contains("[WAIT]");
+        if !is_waiting {
+            return Ok(false);
+        }
+        let restore_mode = if tags.iter().any(|t| t == "wait_from:work") {
+            "work"
+        } else if tags.iter().any(|t| t == "wait_from:chat") {
+            "chat"
+        } else {
+            "plan"
+        };
+        let _ = self.set_chat_lifecycle_title(SetChatStatusRequest {
+            conversation_id: cid.to_string(),
+            status: restore_mode.to_string(),
+            topic: String::new(),
+            keep: None,
+            no_archive: false,
+        })?;
+        Ok(true)
     }
 }
 

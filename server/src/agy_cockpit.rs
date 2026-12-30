@@ -280,7 +280,8 @@ impl CockpitStore {
                 created_at_ms INTEGER NOT NULL,
                 resolved_at_ms INTEGER NOT NULL DEFAULT 0
             );
-            UPDATE cockpit_asks SET status = 'parked' WHERE status = 'pending';",
+            UPDATE cockpit_asks SET status = 'dismissed' WHERE ask_id != 'sys-close-triage' AND status IN ('pending', 'parked');
+            UPDATE cockpit_asks SET status = 'parked' WHERE ask_id = 'sys-close-triage' AND status = 'pending';",
         )
         .map_err(|e| format!("Failed initializing cockpit local.db tables: {e}"))?;
         // Idempotent additive migrations for existing ~/.agy-cockpit/cockpit.db files.

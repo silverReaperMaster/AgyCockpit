@@ -8,7 +8,7 @@
 //!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +243,7 @@ fn infer_project_tag_meta(
 
 /// Loads the single local `TODOS.md` (if configured).
 #[cfg(test)]
+#[allow(dead_code)]
 pub fn load_todos_snapshot(
     todos_path: Option<&Path>,
     project_metas: &[ProjectSpineMeta],

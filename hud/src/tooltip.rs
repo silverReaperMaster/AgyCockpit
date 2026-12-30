@@ -22,6 +22,7 @@ pub fn tooltip_for_action(act: &HudAction) -> &'static str {
         HudAction::ClearFocus => "Clear pinned North-Star Focus",
         HudAction::ToggleTodoDrawer => "Focus Queue (TODOS.md)",
         HudAction::ToggleActiveChatsDrawer => "Active chats & Main Project priority",
+        HudAction::OpenWaitingChats => "Chats waiting on your answer — auto-clears when you reply",
         HudAction::OpenUnreadChats => "Unread chats — clears automatically when read in Antigravity",
         HudAction::ToggleBurn10mDrawer => "10-minute token burn & subagent tree",
         HudAction::OpenSpark => "Quick-add a todo to TODOS.md (Enter saves)",

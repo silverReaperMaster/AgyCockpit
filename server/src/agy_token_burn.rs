@@ -151,6 +151,8 @@ pub struct ActiveCarbonChat {
     #[serde(default)]
     pub marked_as_unread: bool,
     #[serde(default)]
+    pub is_waiting: bool,
+    #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
     #[serde(default)]
     pub running_child_count: usize,
@@ -1400,6 +1402,7 @@ fn aggregate_snapshot(
                 is_cold_cache,
                 is_unread: false,
                 marked_as_unread: false,
+                is_waiting: false,
                 last_user_view_time_ms: None,
                 running_child_count: 0,
                 running_children: Vec::new(),
@@ -1509,6 +1512,7 @@ fn aggregate_snapshot(
                 is_cold_cache: false,
                 is_unread: false,
                 marked_as_unread: false,
+                is_waiting: false,
                 last_user_view_time_ms: None,
                 running_child_count: count,
                 running_children: children,

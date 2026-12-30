@@ -7,9 +7,9 @@
 //!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
 //!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -380,8 +380,9 @@ impl CockpitStore {
             let preview = tail.map(|t| t.preview).filter(|s| !s.is_empty()).unwrap_or_else(|| raw_title.to_string());
             let is_passive_status = matches!(code.as_str(), "HOLD" | "TODO" | "INFO")
                 || tags.iter().any(|t| t == "status:hold" || t == "status:todo" || t == "status:info");
-            let needs_you = !is_passive_status && !is_keep && (has_error || has_question || (last_model && matches!(code.as_str(), "WORK" | "PLAN")));
-            let ask_type = if has_error { "Error / Blocked" } else if code == "TODO" { "Queued Next" } else if code == "INFO" { "Reference" } else if has_question { "Waiting on Reply" } else if matches!(code.as_str(), "WORK" | "PLAN") { "Turn Finished" } else { "Idle" };
+            let is_explicit_wait = code == "WAIT" || tags.iter().any(|t| t == "status:wait");
+            let needs_you = !is_passive_status && !is_keep && (is_explicit_wait || has_error || has_question || (last_model && matches!(code.as_str(), "WORK" | "PLAN")));
+            let ask_type = if has_error { "Error / Blocked" } else if code == "TODO" { "Queued Next" } else if code == "INFO" { "Reference" } else if is_explicit_wait || has_question { "Waiting on Reply" } else if matches!(code.as_str(), "WORK" | "PLAN") { "Turn Finished" } else { "Idle" };
 
             let card = RadarThreadCard {
                 id: cid, project_id: pid.clone(), proj_name, proj_icon, spine_hex, status_code: code,

@@ -8,6 +8,13 @@
         "timeout": 4
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./hooks/agy_cockpit_hook.ps1",
+        "timeout": 4
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "edit_file|write_file",

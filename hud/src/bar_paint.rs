@@ -1210,21 +1210,33 @@ pub fn paint_hud_frame(
 
     canvas.draw_grip_dots(ox + 10, oy + 12, Rgba::from_u8(148, 163, 184, 0.55));
 
+    let waiting_n = state_snap
+        .snapshot
+        .waiting_count
+        .max(state_snap.waiting_chats.len());
+    let unread_fyi_n = state_snap
+        .unread_chats
+        .iter()
+        .filter(|u| u.is_unread && !u.is_waiting)
+        .count();
+
     if minimized {
-        let unread_n = state_snap.snapshot.unread_count;
         let c_short = match &state_snap.snapshot.token_burn {
             Some(b) => {
                 let cap = if b.carbon_chat_cap == 0 { 2 } else { b.carbon_chat_cap };
                 let act = b.active_chats_10m.max(b.active_carbon_count);
                 if b.status == "RED_CARBON_ALARM" {
                     format!("A:{act} • !C:{}/{}", b.active_carbon_count, cap)
-                } else if unread_n > 0 {
-                    format!("{unread_n} Unread • A:{act}")
+                } else if waiting_n > 0 {
+                    format!("? {waiting_n} Wait • A:{act}")
+                } else if unread_fyi_n > 0 {
+                    format!("{unread_fyi_n} Unread • A:{act}")
                 } else {
                     format!("A:{act} • C:{}/{}", b.active_carbon_count, cap)
                 }
             }
-            None if unread_n > 0 => format!("{unread_n} Unread"),
+            None if waiting_n > 0 => format!("? {waiting_n} Wait"),
+            None if unread_fyi_n > 0 => format!("{unread_fyi_n} Unread"),
             None => "A:… • C:…".to_string(),
         };
         let (dot_col, mini_fg, mini_lbl) = if !state_snap.last_feedback.is_empty() {
@@ -1249,6 +1261,12 @@ pub fn paint_hud_frame(
             let noun = if n == 1 { "Ask" } else { "Asks" };
             let prefix = if a.is_live_ask() { "⚡ " } else { "" };
             (spine_col, fg, format!("{prefix}{n} {noun} waiting"))
+        } else if waiting_n > 0 {
+            (
+                Rgba::from_u8(251, 191, 36, 1.0),
+                Rgba::from_u8(253, 230, 138, 1.0),
+                c_short,
+            )
         } else {
             let dot = if state_snap
                 .snapshot
@@ -1470,13 +1488,50 @@ pub fn paint_hud_frame(
         TextStyle::Bold,
     );
 
-    // Unread indicator pill (`1 Unread` + vector glow dot) — shown ONLY when >= 1 unarchived top-level chat is unread.
-    let unread_n = state_snap.snapshot.unread_count;
-    if unread_n > 0 {
-        let unread_lbl = format!("   {unread_n} Unread");
-        let unread_w = if unread_n >= 100 {
+    // Waiting indicator pill (`N Waiting` + amber glow dot) — shown when >= 1 chat awaits human reply.
+    if waiting_n > 0 {
+        let wait_lbl = format!("   {waiting_n} Waiting");
+        let wait_w = if waiting_n >= 100 {
+            106
+        } else if waiting_n >= 10 {
             98
-        } else if unread_n >= 10 {
+        } else {
+            90
+        };
+        let idx_wait = new_hits.len();
+        let rc_wait = top_row.take(wait_w);
+        new_hits.push(HudHitBox {
+            rect: rc_wait,
+            action: HudAction::OpenWaitingChats,
+        });
+        canvas.draw_pill_btn(
+            rc_wait,
+            &wait_lbl,
+            if hover_idx == Some(idx_wait) {
+                Rgba::from_u8(146, 64, 14, 0.98)
+            } else if chats_open {
+                Rgba::from_u8(133, 77, 14, 0.96)
+            } else {
+                Rgba::from_u8(120, 53, 15, 0.95)
+            },
+            Rgba::from_u8(251, 191, 36, 0.98),
+            Rgba::from_u8(254, 243, 199, 1.0),
+            TextStyle::Bold,
+        );
+        canvas.draw_glow_dot(
+            (rc_wait.left + 12) as f32,
+            (rc_wait.top + rc_wait.bottom) as f32 * 0.5,
+            3.2,
+            Rgba::from_u8(251, 191, 36, 1.0),
+        );
+    }
+
+    // Unread indicator pill (`1 Unread` + vector glow dot) — counts ONLY non-waiting FYI unread chats.
+    if unread_fyi_n > 0 {
+        let unread_lbl = format!("   {unread_fyi_n} Unread");
+        let unread_w = if unread_fyi_n >= 100 {
+            98
+        } else if unread_fyi_n >= 10 {
             92
         } else {
             84
@@ -1628,7 +1683,8 @@ pub fn paint_hud_frame(
                 drawer_top,
                 &state_snap.active_chats,
                 &state_snap.unread_chats,
-                state_snap.snapshot.unread_count,
+                &state_snap.waiting_chats,
+                waiting_n,
                 state_snap.snapshot.token_burn.as_ref(),
                 &state_snap.snapshot.focus.main_project_id,
                 &state_snap.snapshot.focus.main_project_name,

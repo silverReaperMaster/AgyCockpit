@@ -427,6 +427,10 @@ pub struct HudSnapshotDto {
     pub unread_count: usize,
     #[serde(default)]
     pub unread_chats: Vec<HudUnreadChatRow>,
+    #[serde(default)]
+    pub waiting_count: usize,
+    #[serde(default)]
+    pub waiting_chats: Vec<HudUnreadChatRow>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -445,6 +449,8 @@ pub struct HudUnreadChatRow {
     pub is_unread: bool,
     #[serde(default)]
     pub marked_as_unread: bool,
+    #[serde(default)]
+    pub is_waiting: bool,
     #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
     #[serde(default)]
@@ -514,6 +520,8 @@ pub struct HudActiveChatRow {
     #[serde(default)]
     pub marked_as_unread: bool,
     #[serde(default)]
+    pub is_waiting: bool,
+    #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
     #[serde(default)]
     pub running_child_count: usize,
@@ -527,6 +535,7 @@ pub struct HudRuntimeState {
     pub snapshot: HudSnapshotDto,
     pub active_chats: Vec<HudActiveChatRow>,
     pub unread_chats: Vec<HudUnreadChatRow>,
+    pub waiting_chats: Vec<HudUnreadChatRow>,
     pub last_feedback: String,
     pub feedback_until_tick: u64,
     pub pending_hud_pos: Option<(u64, i32, i32)>,
@@ -546,9 +555,12 @@ impl Default for HudRuntimeState {
                 active_chats: Vec::new(),
                 unread_count: 0,
                 unread_chats: Vec::new(),
+                waiting_count: 0,
+                waiting_chats: Vec::new(),
             },
             active_chats: Vec::new(),
             unread_chats: Vec::new(),
+            waiting_chats: Vec::new(),
             last_feedback: String::new(),
             feedback_until_tick: 0,
             pending_hud_pos: None,
@@ -692,6 +704,7 @@ fn apply_snapshot_preserving_pending_pos(guard: &mut HudRuntimeState, mut snap: 
     guard.connected = true;
     guard.active_chats = snap.active_chats.clone();
     guard.unread_chats = snap.unread_chats.clone();
+    guard.waiting_chats = snap.waiting_chats.clone();
     guard.snapshot = snap;
 }
 

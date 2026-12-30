@@ -239,29 +239,6 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "ask_architect",
-            "title": "Ask Architect (Live Monitor-2 HUD & Cockpit A/B Choice)",
-            "description": "Present a crisp Option A vs. Option B architectural or implementation choice directly on the architect's Desktop Zero-Focus-Steal HUD and Cockpit Radar. Holds open up to timeout_secs (default 90s) for a 1-click same-turn answer; if the architect is deep in focus or away, parks cleanly into Radar & Asks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Project name or ANTIGRAVITY_PROJECT_ID." },
-                    "question": { "type": "string", "description": "1-sentence high-signal A-vs-B fork question (<= 140 chars so both sides of the fork read cleanly at a glance)." },
-                    "option_a": { "type": "string", "description": "Crisp Option A headline + key tradeoff (<= 115 chars; move itemized file/metric lists into 'details')." },
-                    "option_b": { "type": "string", "description": "Crisp Option B headline + key tradeoff (<= 115 chars; move itemized file/metric lists into 'details')." },
-                    "recommendation": { "type": "string", "description": "Optional 'Option A — <1-clause why>' or 'Option B — <1-clause why>' (<= 120 chars)." },
-                    "context_line": { "type": "string", "description": "Optional 1-line file/module hotspot path (<= 95 chars)." },
-                    "details": { "type": "string", "description": "Optional multi-line bulleted tradeoffs, specs, or risks (<= 6 short lines separated by real newline \\n) revealed when expanding Details on the HUD card." },
-                    "conversation_id": { "type": "string", "description": "Optional ANTIGRAVITY_CONVERSATION_ID so the HUD displays the exact asking chat topic." },
-                    "timeout_secs": { "type": "integer", "description": "Seconds to wait for instant 1-click HUD answer before parking (default 90)." }
-                },
-                "required": ["project", "question", "option_a", "option_b"]
-            },
-            "_meta": {
-                "ui": { "visibility": ["model"] }
-            }
-        }),
-        json!({
             "name": "set_main_project",
             "title": "Set or Clear Main Priority Project",
             "description": "Set, read, or clear the architect's Main Priority Project in AgyCockpit (:4320). Updates the Monitor-2 HUD Active Chats drawer (<2ms SSE) so off-priority project chats display a SIDE badge while Main Project chats stay highlighted. Omit both 'project' and 'clear' to read the current Main Project.",
@@ -285,14 +262,14 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
         json!({
             "name": "set_chat_status",
             "title": "Set Chat Color Spine & Lifecycle Status",
-            "description": "Update an Antigravity conversation's deterministic project color circle, lifecycle badge (WORK/PLAN/CHAT/TODO/HOLD/INFO/DONE/CLOSED), frozen short topic (<=28 chars), and optional keep flag. Records recent-renames.json for the HUD RENAMED badge and protects the Active-project 1-chat floor when closing.",
+            "description": "Update an Antigravity conversation's deterministic project color circle, lifecycle badge (WORK/PLAN/WAIT/CHAT/TODO/HOLD/INFO/DONE/CLOSED), frozen short topic (<=28 chars), and optional keep flag. Use status='wait' (❓[WAIT]) whenever ending a turn waiting on user reply; AgyCockpit auto-restores prior WORK/PLAN on reply.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversation_id": { "type": "string", "description": "ANTIGRAVITY_CONVERSATION_ID." },
                     "status": {
                         "type": "string",
-                        "enum": ["work", "plan", "chat", "todo", "hold", "info", "done", "closed"],
+                        "enum": ["work", "plan", "wait", "chat", "todo", "hold", "info", "done", "closed"],
                         "description": "Lifecycle state."
                     },
                     "topic": { "type": "string", "description": "Optional short topic (<=28 chars). Omit on status transitions to keep the existing topic frozen." },
@@ -363,12 +340,12 @@ pub fn build_cockpit_tool_schemas() -> Vec<Value> {
         json!({
             "name": "cockpit_thread",
             "title": "Update Conversation State",
-            "description": "App-only 1-click thread triage (toggle_pin, hold, todo, info, done, close, work, plan, archive, unarchive).",
+            "description": "App-only 1-click thread triage (toggle_pin, hold, todo, info, done, close, work, plan, wait, archive, unarchive).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversation_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["toggle_pin", "hold", "todo", "info", "done", "close", "work", "plan", "archive", "unarchive"] }
+                    "action": { "type": "string", "enum": ["toggle_pin", "hold", "todo", "info", "done", "close", "work", "plan", "wait", "archive", "unarchive"] }
                 },
                 "required": ["conversation_id", "action"]
             },
@@ -802,7 +779,7 @@ fn handle_single_rpc(store: &CockpitStore, msg: &Value) -> Option<Value> {
                         "name": "agy-cockpit-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Antigravity 3-Zone Cockpit MCP Apps: open_projects (Zone 1 full-page Projects Switchboard & <15ms FTS5 search), open_todos (Left-Sidebar & Side-Pane Todo Checklist App), manage_todos (MCP read/add/check/uncheck/edit todo checklist), open_cockpit (Zone 3 side-pane Attention Radar), and ask_architect (live Monitor-2 HUD & Radar Option A/B decision broker)."
+                    "instructions": "Antigravity 3-Zone Cockpit MCP Apps: open_projects (Zone 1 full-page Projects Switchboard & <15ms FTS5 search), open_todos (Left-Sidebar & Side-Pane Todo Checklist App), manage_todos (MCP read/add/check/uncheck/edit todo checklist), open_cockpit (Zone 3 side-pane Attention Radar), and set_chat_status (lifecycle badges including status='wait' for ❓[WAIT] when waiting on user reply)."
                 }),
             ))
         }

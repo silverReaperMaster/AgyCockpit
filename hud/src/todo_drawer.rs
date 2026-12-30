@@ -45,6 +45,7 @@ impl TodoDrawerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudAction {
     ToggleActiveChatsDrawer,
+    OpenWaitingChats,
     OpenUnreadChats,
     ToggleBurn10mDrawer,
     SelectActiveChat(String),

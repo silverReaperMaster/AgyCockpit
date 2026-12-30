@@ -557,6 +557,7 @@ fn compute_target_window_height(
             base + compute_active_chats_drawer_height(
                 &st.active_chats,
                 &st.unread_chats,
+                &st.waiting_chats,
                 expanded_active_children,
                 drawer.active_window_dropdown_open,
             )
@@ -834,6 +835,7 @@ fn scroll_hud_by(hwnd: HWND, delta_rows: i32) {
                     count_display_chat_rows(
                         &st.active_chats,
                         &st.unread_chats,
+                        &st.waiting_chats,
                         &ui.expanded_active_children,
                     )
                 })
@@ -915,7 +917,7 @@ fn dispatch_click(hwnd: HWND, x: i32, y: i32) {
             }
             sync_geometry_and_visibility(hwnd, true);
         }
-        HudAction::OpenUnreadChats => {
+        HudAction::OpenWaitingChats | HudAction::OpenUnreadChats => {
             if let Ok(mut ui) = BAR_UI.lock() {
                 if ui.drawer.active == ActiveDrawer::ActiveChats && ui.drawer.active_chats_scroll == 0 {
                     ui.drawer.active = ActiveDrawer::None;
@@ -961,6 +963,7 @@ fn dispatch_click(hwnd: HWND, x: i32, y: i32) {
                         count_display_chat_rows(
                             &st.active_chats,
                             &st.unread_chats,
+                            &st.waiting_chats,
                             &ui.expanded_active_children,
                         )
                     })

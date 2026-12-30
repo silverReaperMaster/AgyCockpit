@@ -16,6 +16,10 @@ try {
     # Stock Windows PowerShell 5.1 fallback when shadow binary is not staged yet.
     $inObj = $raw | ConvertFrom-Json
     if ($inObj.hookEventName) { $eventName = [string]$inObj.hookEventName }
+    if ($eventName -eq "PreInvocation" -and $null -ne $inObj.invocationNum -and [int]$inObj.invocationNum -gt 0) {
+      [Console]::Out.Write('{}')
+      exit 0
+    }
     $convId = if ($inObj.conversationId) { [string]$inObj.conversationId } else { [string]$env:ANTIGRAVITY_CONVERSATION_ID }
     $wsPaths = @()
     if ($inObj.workspacePaths) { $wsPaths = @($inObj.workspacePaths | ForEach-Object { [string]$_ }) }

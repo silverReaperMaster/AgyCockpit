@@ -180,6 +180,7 @@ pub fn status_badge_for(code: &str) -> &'static str {
     match code {
         "WORK" => "⚡[WORK]",
         "PLAN" => "📐[PLAN]",
+        "WAIT" => "❓[WAIT]",
         "TODO" => "📋[TODO]",
         "HOLD" => "⏸️[HOLD]",
         "INFO" => "📎[INFO]",
@@ -190,7 +191,7 @@ pub fn status_badge_for(code: &str) -> &'static str {
 }
 
 pub fn has_explicit_lifecycle_tag(raw_title: &str, tags: &[String]) -> bool {
-    for code in ["WORK", "PLAN", "CHAT", "TODO", "HOLD", "INFO", "DONE", "KEEP"] {
+    for code in ["WORK", "PLAN", "WAIT", "CHAT", "TODO", "HOLD", "INFO", "DONE", "KEEP"] {
         let token = format!("[{code}]");
         if raw_title.contains(&token) {
             return true;
@@ -207,7 +208,7 @@ pub fn parse_title_parts(raw_title: &str, tags: &[String]) -> (String, String) {
     } else {
         raw_title.trim()
     };
-    for code in ["WORK", "PLAN", "CHAT", "TODO", "HOLD", "INFO", "DONE", "KEEP"] {
+    for code in ["WORK", "PLAN", "WAIT", "CHAT", "TODO", "HOLD", "INFO", "DONE", "KEEP"] {
         let token = format!("[{code}]");
         if let Some(pos) = safe.find(&token) {
             let cleaned = strip_leading_decorations(safe[pos + token.len()..].trim());
@@ -227,6 +228,8 @@ pub fn parse_title_parts(raw_title: &str, tags: &[String]) -> (String, String) {
         "HOLD"
     } else if tags.iter().any(|t| t == "status:info") {
         "INFO"
+    } else if tags.iter().any(|t| t == "status:wait") {
+        "WAIT"
     } else if tags.iter().any(|t| t == "status:work") {
         "WORK"
     } else if tags.iter().any(|t| t == "status:plan") {
@@ -299,12 +302,33 @@ pub fn read_transcript_tail_signal(conversation_id: &str) -> Option<TailSignal> 
         if ty == "USER_INPUT" || src == "USER_EXPLICIT" {
             last_speaker = "USER".to_string();
             has_error_tail = false;
-        } else if ty == "PLANNER_RESPONSE"
-            && let Some(c) = step.get("content").and_then(Value::as_str)
-            && !c.trim().is_empty()
-        {
-            last_speaker = "MODEL".to_string();
-            last_assistant = c.trim().to_string();
+        } else if ty == "PLANNER_RESPONSE" {
+            if let Some(c) = step.get("content").and_then(Value::as_str)
+                && !c.trim().is_empty()
+            {
+                last_speaker = "MODEL".to_string();
+                last_assistant = c.trim().to_string();
+            }
+            if let Some(tcs) = step.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    if tc.get("name").and_then(Value::as_str) == Some("ask_question") {
+                        last_speaker = "MODEL".to_string();
+                        if !extract_assistant_tail_signal(&last_assistant).1 {
+                            let q = tc
+                                .pointer("/args/questions/0/question")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Waiting on your answer?");
+                            last_assistant = if q.ends_with('?') {
+                                q.to_string()
+                            } else {
+                                format!("{q}?")
+                            };
+                        }
+                    }
+                }
+            }
         }
         if ty == "ERROR" || st == "ERROR" {
             has_error_tail = true;
@@ -575,6 +599,24 @@ mod tests {
             super::parse_title_parts("API Auth Context", &["status:info".to_string()]);
         assert_eq!(tag_code, "INFO");
         assert_eq!(tag_topic, "API Auth Context");
+    }
+
+    #[test]
+    fn parses_wait_lifecycle_badge_and_preserves_frozen_topic() {
+        let (code, topic) =
+            super::parse_title_parts("🔴 ❓[WAIT] Ask Architect & Crow", &[]);
+        assert_eq!(code, "WAIT");
+        assert_eq!(topic, "Ask Architect & Crow");
+        assert_eq!(super::status_badge_for("WAIT"), "❓[WAIT]");
+        assert!(!super::topic_changed(
+            "🔴 📐[PLAN] Ask Architect & Crow",
+            "🔴 ❓[WAIT] Ask Architect & Crow"
+        ));
+
+        let (tag_code, tag_topic) =
+            super::parse_title_parts("Ask Architect & Crow", &["status:wait".to_string()]);
+        assert_eq!(tag_code, "WAIT");
+        assert_eq!(tag_topic, "Ask Architect & Crow");
     }
 
     #[test]

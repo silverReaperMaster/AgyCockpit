@@ -239,6 +239,17 @@ pub fn run_hook_mode(port: u16) -> i32 {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if event_name == "PreInvocation"
+            && in_obj
+                .get("invocationNum")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                > 0
+        {
+            print!("{{}}");
+            let _ = io::stdout().flush();
+            return 0;
+        }
         let conv_id = in_obj
             .get("conversationId")
             .and_then(Value::as_str)
@@ -358,7 +369,7 @@ pub fn run_title_cli(args: &[String], port: u16, db_path: Option<PathBuf>) -> i3
     }
 
     if status.trim().is_empty() {
-        eprintln!("Usage: agy-cockpit-server title --status <work|plan|chat|todo|hold|info|done|closed> [--topic \"...\"] [--conversation-id <id>] [--keep|--unkeep] [--no-archive]");
+        eprintln!("Usage: agy-cockpit-server title --status <work|plan|wait|chat|todo|hold|info|done|closed> [--topic \"...\"] [--conversation-id <id>] [--keep|--unkeep] [--no-archive]");
         return 2;
     }
     let resolved_db = db_path.unwrap_or_else(default_cockpit_db_path);

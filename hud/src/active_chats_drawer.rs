@@ -39,6 +39,7 @@ pub struct DrawerChatRow<'a> {
     pub is_cold_cache: bool,
     pub is_unread: bool,
     pub marked_as_unread: bool,
+    pub is_waiting: bool,
     pub is_outside_window_unread: bool,
     pub running_child_count: usize,
     pub children_expanded: bool,
@@ -79,6 +80,7 @@ fn push_parent_with_optional_children<'a>(
         is_cold_cache: parent.is_cold_cache,
         is_unread: parent.is_unread,
         marked_as_unread: parent.marked_as_unread,
+        is_waiting: parent.is_waiting && !parent.is_running,
         is_outside_window_unread: false,
         running_child_count: parent.running_child_count,
         children_expanded: is_expanded,
@@ -103,6 +105,7 @@ fn push_parent_with_optional_children<'a>(
                 is_cold_cache: false,
                 is_unread: false,
                 marked_as_unread: false,
+                is_waiting: false,
                 is_outside_window_unread: false,
                 running_child_count: 0,
                 children_expanded: false,
@@ -120,32 +123,75 @@ fn push_parent_with_optional_children<'a>(
 pub fn build_display_chat_rows<'a>(
     active_chats: &'a [HudActiveChatRow],
     unread_chats: &'a [HudUnreadChatRow],
+    waiting_chats: &'a [HudUnreadChatRow],
     expanded_children_parents: &[String],
 ) -> Vec<DrawerChatRow<'a>> {
     let now_ms = current_epoch_ms();
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(active_chats.len());
-    let mut out: Vec<DrawerChatRow<'a>> = Vec::with_capacity(active_chats.len() + unread_chats.len());
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(active_chats.len() + waiting_chats.len());
+    let mut out: Vec<DrawerChatRow<'a>> =
+        Vec::with_capacity(active_chats.len() + unread_chats.len() + waiting_chats.len());
 
+    let mut active_waiting: Vec<&'a HudActiveChatRow> = Vec::new();
     let mut active_unread: Vec<&'a HudActiveChatRow> = Vec::new();
     let mut active_read: Vec<&'a HudActiveChatRow> = Vec::new();
 
     for c in active_chats {
         seen.insert(c.conversation_id.as_str());
-        if c.is_unread {
+        if c.is_waiting && !c.is_running {
+            active_waiting.push(c);
+        } else if c.is_unread {
             active_unread.push(c);
         } else {
             active_read.push(c);
         }
     }
 
-    // Surface all unread rows at the very top of the drawer (active-window unread first, then older unread)
-    // so clicking `[N Unread]` in the HUD bar always reveals every unread thread at Row #1 without scrolling.
+    // 1. Float all WAITING chats (in-window first, then out-of-window) to the very top above UNREAD and RUN.
+    for c in active_waiting {
+        push_parent_with_optional_children(&mut out, c, expanded_children_parents);
+    }
+
+    for w in waiting_chats {
+        if !w.is_waiting || !seen.insert(w.conversation_id.as_str()) {
+            continue;
+        }
+        let age_secs = w
+            .last_modified_time_ms
+            .filter(|&ms| ms > 0 && now_ms > ms)
+            .map(|ms| ((now_ms - ms) / 1000) as u64)
+            .unwrap_or(0);
+        out.push(DrawerChatRow {
+            conversation_id: &w.conversation_id,
+            project_id: &w.project_id,
+            project_name: &w.project_name,
+            spine_hex: &w.spine_hex,
+            label: &w.label,
+            model: "",
+            last_turn_age_secs: age_secs,
+            is_carbon: false,
+            is_running: false,
+            recently_renamed: false,
+            cache_hit_pct: 0.0,
+            is_bloated: false,
+            is_cold_cache: false,
+            is_unread: w.is_unread,
+            marked_as_unread: w.marked_as_unread,
+            is_waiting: true,
+            is_outside_window_unread: true,
+            running_child_count: 0,
+            children_expanded: false,
+            is_child_subrow: false,
+            agent_name: "",
+        });
+    }
+
+    // 2. Surface remaining non-waiting UNREAD chats (active-window unread first, then older unread).
     for c in active_unread {
         push_parent_with_optional_children(&mut out, c, expanded_children_parents);
     }
 
     for u in unread_chats {
-        if !u.is_unread || seen.contains(u.conversation_id.as_str()) {
+        if !u.is_unread || !seen.insert(u.conversation_id.as_str()) {
             continue;
         }
         let age_secs = u
@@ -169,6 +215,7 @@ pub fn build_display_chat_rows<'a>(
             is_cold_cache: false,
             is_unread: true,
             marked_as_unread: u.marked_as_unread,
+            is_waiting: u.is_waiting && !u.is_running,
             is_outside_window_unread: true,
             running_child_count: 0,
             children_expanded: false,
@@ -186,9 +233,10 @@ pub fn build_display_chat_rows<'a>(
 pub fn count_display_chat_rows(
     active_chats: &[HudActiveChatRow],
     unread_chats: &[HudUnreadChatRow],
+    waiting_chats: &[HudUnreadChatRow],
     expanded_children_parents: &[String],
 ) -> usize {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(active_chats.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(active_chats.len() + waiting_chats.len());
     let mut expanded_child_rows = 0usize;
     for c in active_chats {
         seen.insert(c.conversation_id.as_str());
@@ -201,11 +249,15 @@ pub fn count_display_chat_rows(
             expanded_child_rows += c.running_children.len();
         }
     }
-    let extra = unread_chats
+    let extra_wait = waiting_chats
         .iter()
-        .filter(|u| u.is_unread && !seen.contains(u.conversation_id.as_str()))
+        .filter(|w| w.is_waiting && seen.insert(w.conversation_id.as_str()))
         .count();
-    active_chats.len() + extra + expanded_child_rows
+    let extra_unread = unread_chats
+        .iter()
+        .filter(|u| u.is_unread && seen.insert(u.conversation_id.as_str()))
+        .count();
+    active_chats.len() + extra_wait + extra_unread + expanded_child_rows
 }
 
 pub fn preset_short_label(mins: u64) -> &'static str {
@@ -235,10 +287,11 @@ fn preset_empty_label(mins: u64) -> &'static str {
 pub fn compute_active_chats_drawer_height(
     chats: &[HudActiveChatRow],
     unread_chats: &[HudUnreadChatRow],
+    waiting_chats: &[HudUnreadChatRow],
     expanded_children_parents: &[String],
     dropdown_open: bool,
 ) -> i32 {
-    let row_cnt = count_display_chat_rows(chats, unread_chats, expanded_children_parents);
+    let row_cnt = count_display_chat_rows(chats, unread_chats, waiting_chats, expanded_children_parents);
     let vis_rows = row_cnt.clamp(1, MAX_VISIBLE_ACTIVE_CHAT_ROWS) as i32;
     let normal = ACTIVE_CHATS_HEADER_H + vis_rows * ACTIVE_CHATS_ROW_H + ACTIVE_CHATS_BOTTOM_PAD;
     if dropdown_open {
@@ -331,7 +384,8 @@ pub fn paint_active_chats_drawer(
     y_top: i32,
     chats: &[HudActiveChatRow],
     unread_chats: &[HudUnreadChatRow],
-    unread_count: usize,
+    waiting_chats: &[HudUnreadChatRow],
+    waiting_count: usize,
     token_burn: Option<&HudTokenBurnDto>,
     main_project_id: &str,
     main_project_name: &str,
@@ -352,7 +406,8 @@ pub fn paint_active_chats_drawer(
         1.0,
     );
 
-    let display_rows = build_display_chat_rows(chats, unread_chats, expanded_children_parents);
+    let display_rows =
+        build_display_chat_rows(chats, unread_chats, waiting_chats, expanded_children_parents);
     let hdr_y1 = y_top + 5;
     let hdr_y2 = y_top + 29;
     let total = display_rows.len();
@@ -511,8 +566,17 @@ pub fn paint_active_chats_drawer(
     };
     let running_n = chats.iter().filter(|c| c.is_running).count();
     let short_win = preset_short_label(win_m);
-    let unread_suffix = if unread_count > 0 {
-        format!("  •  {unread_count} Unread")
+    let wait_suffix = if waiting_count > 0 {
+        format!("  •  {waiting_count} Waiting")
+    } else {
+        String::new()
+    };
+    let non_wait_unread = unread_chats
+        .iter()
+        .filter(|u| u.is_unread && !u.is_waiting)
+        .count();
+    let unread_suffix = if non_wait_unread > 0 {
+        format!("  •  {non_wait_unread} Unread")
     } else {
         String::new()
     };
@@ -524,9 +588,9 @@ pub fn paint_active_chats_drawer(
     let hdr_title = if total > MAX_VISIBLE_ACTIVE_CHAT_ROWS {
         let start_n = clamped_scroll + 1;
         let end_n = (clamped_scroll + MAX_VISIBLE_ACTIVE_CHAT_ROWS).min(total);
-        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Run{unread_suffix}  •  {start_n}–{end_n}{main_suffix}", chats.len())
+        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Run{wait_suffix}{unread_suffix}  •  {start_n}–{end_n}{main_suffix}", chats.len())
     } else {
-        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Running{unread_suffix}{main_suffix}", chats.len())
+        format!("Active Chats (≤{short_win})  •  {} Total  •  {running_n} Running{wait_suffix}{unread_suffix}{main_suffix}", chats.len())
     };
     canvas.draw_text(
         RECT {
@@ -723,6 +787,8 @@ pub fn paint_active_chats_drawer(
                 Rgba::from_u8(23, 54, 92, 0.90)
             } else if hovered {
                 Rgba::from_u8(28, 42, 66, 0.80)
+            } else if chat.is_waiting && !chat.is_running {
+                Rgba::from_u8(52, 34, 12, 0.58)
             } else if chat.is_unread {
                 Rgba::from_u8(18, 36, 62, 0.62)
             } else if idx % 2 == 0 {
@@ -737,6 +803,13 @@ pub fn paint_active_chats_drawer(
                     6.0,
                     Rgba::from_u8(56, 189, 248, 0.95),
                     1.3,
+                );
+            } else if chat.is_waiting && !chat.is_running {
+                canvas.stroke_rounded_rect(
+                    row_rc,
+                    6.0,
+                    Rgba::from_u8(245, 158, 11, 0.52),
+                    1.0,
                 );
             } else if chat.is_unread {
                 canvas.stroke_rounded_rect(
@@ -765,9 +838,11 @@ pub fn paint_active_chats_drawer(
                 },
             );
 
-            // Live running vs unread / recently-renamed (blue cue) vs recent dot
+            // Live running vs waiting vs unread / recently-renamed (blue cue) vs recent dot
             let dot_col = if chat.is_running {
                 Rgba::from_u8(74, 222, 128, 1.0)
+            } else if chat.is_waiting {
+                Rgba::from_u8(251, 191, 36, 1.0)
             } else if chat.is_unread || chat.recently_renamed || selected {
                 Rgba::from_u8(56, 189, 248, 1.0)
             } else {
@@ -819,7 +894,17 @@ pub fn paint_active_chats_drawer(
                 canvas.draw_badge_pill(rc_model, &model_lbl, m_bg, m_brd, m_fg, TextStyle::Small);
             }
 
-            if chat.is_unread {
+            if chat.is_waiting && !chat.is_running {
+                let rc_wait = rrow.take(62);
+                canvas.draw_badge_pill(
+                    rc_wait,
+                    "WAIT",
+                    Rgba::from_u8(180, 83, 9, 0.96),
+                    Rgba::from_u8(253, 224, 71, 0.98),
+                    Rgba::from_u8(255, 255, 255, 1.0),
+                    TextStyle::Bold,
+                );
+            } else if chat.is_unread {
                 let rc_unread = rrow.take(66);
                 let border_col = if chat.marked_as_unread {
                     Rgba::from_u8(165, 243, 252, 1.0)
@@ -963,6 +1048,8 @@ pub fn paint_active_chats_drawer(
                 TextStyle::Bold,
                 if is_main {
                     Rgba::from_u8(253, 224, 71, 1.0)
+                } else if chat.is_waiting && !chat.is_running {
+                    Rgba::from_u8(253, 230, 138, 1.0)
                 } else if selected || chat.is_unread {
                     Rgba::from_u8(186, 230, 253, 1.0)
                 } else if is_off_main {
@@ -991,12 +1078,12 @@ pub fn paint_active_chats_drawer(
                     bottom: ry2,
                 },
                 &display_title,
-                if chat.is_running || chat.is_unread || selected || is_main {
+                if chat.is_running || chat.is_waiting || chat.is_unread || selected || is_main {
                     TextStyle::Bold
                 } else {
                     TextStyle::Small
                 },
-                if chat.is_running || chat.is_unread || selected {
+                if chat.is_running || chat.is_waiting || chat.is_unread || selected {
                     Rgba::from_u8(248, 250, 252, 1.0)
                 } else if is_off_main {
                     Rgba::from_u8(203, 213, 225, 0.72)
@@ -1070,7 +1157,7 @@ mod tests {
         assert_eq!(preset_short_label(10), "10m");
         assert_eq!(preset_short_label(60), "1h");
         assert_eq!(preset_short_label(240), "4h");
-        assert!(compute_active_chats_drawer_height(&[], &[], &[], true) >= 130);
+        assert!(compute_active_chats_drawer_height(&[], &[], &[], &[], true) >= 130);
     }
 
     #[test]
@@ -1100,8 +1187,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(super::count_display_chat_rows(&active, &unread, &[]), 3);
-        let rows = super::build_display_chat_rows(&active, &unread, &[]);
+        assert_eq!(super::count_display_chat_rows(&active, &unread, &[], &[]), 3);
+        let rows = super::build_display_chat_rows(&active, &unread, &[], &[]);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].conversation_id, "c1");
         assert!(rows[0].is_unread && !rows[0].is_outside_window_unread);
@@ -1110,9 +1197,62 @@ mod tests {
         assert_eq!(rows[2].conversation_id, "c_read");
         assert!(!rows[2].is_unread);
         assert!(
-            compute_active_chats_drawer_height(&active, &unread, &[], false)
-                > compute_active_chats_drawer_height(&active, &[], &[], false)
+            compute_active_chats_drawer_height(&active, &unread, &[], &[], false)
+                > compute_active_chats_drawer_height(&active, &[], &[], &[], false)
         );
+    }
+
+    #[test]
+    fn display_rows_float_waiting_above_unread_and_read() {
+        let active = vec![
+            super::HudActiveChatRow {
+                conversation_id: "c_read".to_string(),
+                ..Default::default()
+            },
+            super::HudActiveChatRow {
+                conversation_id: "c_unread".to_string(),
+                is_unread: true,
+                ..Default::default()
+            },
+            super::HudActiveChatRow {
+                conversation_id: "c_wait_active".to_string(),
+                is_unread: true,
+                is_waiting: true,
+                ..Default::default()
+            },
+        ];
+        let unread = vec![
+            super::HudUnreadChatRow {
+                conversation_id: "c_wait_old".to_string(),
+                is_unread: true,
+                is_waiting: true,
+                ..Default::default()
+            },
+        ];
+        let waiting = vec![
+            super::HudUnreadChatRow {
+                conversation_id: "c_wait_old".to_string(),
+                is_unread: true,
+                is_waiting: true,
+                ..Default::default()
+            },
+            super::HudUnreadChatRow {
+                conversation_id: "c_wait_active".to_string(),
+                is_unread: true,
+                is_waiting: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(super::count_display_chat_rows(&active, &unread, &waiting, &[]), 4);
+        let rows = super::build_display_chat_rows(&active, &unread, &waiting, &[]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].conversation_id, "c_wait_active");
+        assert!(rows[0].is_waiting);
+        assert_eq!(rows[1].conversation_id, "c_wait_old");
+        assert!(rows[1].is_waiting);
+        assert_eq!(rows[2].conversation_id, "c_unread");
+        assert!(rows[2].is_unread && !rows[2].is_waiting);
+        assert_eq!(rows[3].conversation_id, "c_read");
     }
 
     #[test]
@@ -1138,22 +1278,22 @@ mod tests {
         }];
 
         // Collapsed by default -> only 1 parent row visible
-        assert_eq!(super::count_display_chat_rows(&active, &[], &[]), 1);
-        let collapsed = super::build_display_chat_rows(&active, &[], &[]);
+        assert_eq!(super::count_display_chat_rows(&active, &[], &[], &[]), 1);
+        let collapsed = super::build_display_chat_rows(&active, &[], &[], &[]);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].running_child_count, 20);
         assert!(!collapsed[0].children_expanded);
 
         // Expanded inline -> 1 parent + 20 indented child rows (height clamped to MAX_VISIBLE_ACTIVE_CHAT_ROWS)
         let expanded_ids = vec!["parent-1".to_string()];
-        assert_eq!(super::count_display_chat_rows(&active, &[], &expanded_ids), 21);
-        let expanded = super::build_display_chat_rows(&active, &[], &expanded_ids);
+        assert_eq!(super::count_display_chat_rows(&active, &[], &[], &expanded_ids), 21);
+        let expanded = super::build_display_chat_rows(&active, &[], &[], &expanded_ids);
         assert_eq!(expanded.len(), 21);
         assert!(expanded[0].children_expanded);
         assert!(expanded[1].is_child_subrow);
         assert_eq!(expanded[1].agent_name, "self");
         assert_eq!(
-            compute_active_chats_drawer_height(&active, &[], &expanded_ids, false),
+            compute_active_chats_drawer_height(&active, &[], &[], &expanded_ids, false),
             super::ACTIVE_CHATS_HEADER_H
                 + (super::MAX_VISIBLE_ACTIVE_CHAT_ROWS as i32) * super::ACTIVE_CHATS_ROW_H
                 + super::ACTIVE_CHATS_BOTTOM_PAD
@@ -1167,6 +1307,6 @@ mod tests {
             running_children: Vec::new(),
             ..Default::default()
         }];
-        assert_eq!(super::count_display_chat_rows(&done, &[], &expanded_ids), 1);
+        assert_eq!(super::count_display_chat_rows(&done, &[], &[], &expanded_ids), 1);
     }
 }

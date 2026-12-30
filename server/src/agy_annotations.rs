@@ -39,6 +39,8 @@ pub struct AnnotationReadState {
     pub last_user_view_time_ns: Option<i64>,
     pub marked_as_unread: bool,
     pub archived: bool,
+    pub is_wait_tagged: bool,
+    pub is_passive_or_done: bool,
 }
 
 /// Resolved unread state for a conversation after correlating `.pbtxt` with `conversation_summaries.db`.
@@ -46,6 +48,7 @@ pub struct AnnotationReadState {
 pub struct ResolvedUnreadState {
     pub is_unread: bool,
     pub marked_as_unread: bool,
+    pub is_waiting: bool,
     pub last_user_view_time_ms: Option<i64>,
     pub last_modified_time_ms: Option<i64>,
     pub archived: bool,
@@ -67,6 +70,8 @@ pub struct UnreadChatRow {
     pub is_unread: bool,
     #[serde(default)]
     pub marked_as_unread: bool,
+    #[serde(default)]
+    pub is_waiting: bool,
     #[serde(default)]
     pub last_user_view_time_ms: Option<i64>,
     #[serde(default)]
@@ -112,6 +117,36 @@ fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
         }
     }
     i
+}
+
+fn parse_quoted_string(bytes: &[u8], start: usize) -> (Option<String>, usize) {
+    let i = skip_ws_and_comments(bytes, start);
+    if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+        return (None, skip_unknown_value(bytes, i));
+    }
+    let quote = bytes[i];
+    let mut j = i + 1;
+    let mut out = Vec::new();
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            let esc = bytes[j + 1];
+            match esc {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                other => out.push(other),
+            }
+            j += 2;
+            continue;
+        }
+        if b == quote {
+            return (Some(String::from_utf8_lossy(&out).into_owned()), j + 1);
+        }
+        out.push(b);
+        j += 1;
+    }
+    (None, bytes.len())
 }
 
 fn skip_quoted(bytes: &[u8], mut i: usize) -> usize {
@@ -330,6 +365,35 @@ pub fn parse_annotation_pbtxt(raw: &str) -> AnnotationReadState {
                 }
                 i = next;
             }
+            "title" if has_colon => {
+                let (val, next) = parse_quoted_string(bytes, j);
+                if let Some(t) = val {
+                    if t.contains("[WAIT]") {
+                        state.is_wait_tagged = true;
+                    }
+                    if ["[DONE]", "[HOLD]", "[TODO]", "[INFO]"]
+                        .iter()
+                        .any(|b| t.contains(b))
+                    {
+                        state.is_passive_or_done = true;
+                    }
+                }
+                i = next;
+            }
+            "tags" if has_colon => {
+                let (val, next) = parse_quoted_string(bytes, j);
+                if let Some(tag) = val {
+                    if tag == "status:wait" {
+                        state.is_wait_tagged = true;
+                    } else if matches!(
+                        tag.as_str(),
+                        "status:done" | "status:closed" | "status:hold" | "status:todo" | "status:info"
+                    ) {
+                        state.is_passive_or_done = true;
+                    }
+                }
+                i = next;
+            }
             _ => {
                 i = skip_unknown_value(bytes, j);
             }
@@ -513,7 +577,25 @@ mod tests {
         let injected_only = r#"title:"Fix marked_as_unread:true bug"  tags:"status:work""#;
         let st2 = parse_annotation_pbtxt(injected_only);
         assert!(!st2.marked_as_unread);
+        assert!(!st2.is_wait_tagged);
+        assert!(!st2.is_passive_or_done);
         assert_eq!(st2.last_user_view_time_ms, None);
+
+        let wait_raw = r#"title:"🔴 ❓[WAIT] Ask Architect"  tags:"status:wait"  tags:"wait_from:plan""#;
+        let st3 = parse_annotation_pbtxt(wait_raw);
+        assert!(st3.is_wait_tagged);
+        assert!(!st3.is_passive_or_done);
+        assert!(!st3.marked_as_unread);
+
+        let title_only_wait = r#"title:"Fix marked_as_unread:true [WAIT]""#;
+        let st4 = parse_annotation_pbtxt(title_only_wait);
+        assert!(st4.is_wait_tagged);
+        assert!(!st4.marked_as_unread);
+
+        let done_tag = r#"title:"Shipped"  tags:"status:done""#;
+        let st5 = parse_annotation_pbtxt(done_tag);
+        assert!(st5.is_passive_or_done);
+        assert!(!st5.is_wait_tagged);
     }
 
     #[test]

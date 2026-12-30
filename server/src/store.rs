@@ -47,12 +47,17 @@ pub struct HudSlimSnapshot {
     pub unread_count: usize,
     #[serde(default)]
     pub unread_chats: Vec<UnreadChatRow>,
+    #[serde(default)]
+    pub waiting_count: usize,
+    #[serde(default)]
+    pub waiting_chats: Vec<UnreadChatRow>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct CachedUnreadState {
     by_id: HashMap<String, ResolvedUnreadState>,
     unread_chats: Vec<UnreadChatRow>,
+    waiting_chats: Vec<UnreadChatRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,6 +445,7 @@ impl CockpitStore {
 
         let mut by_id: HashMap<String, ResolvedUnreadState> = HashMap::with_capacity(summaries.len());
         let mut unread_chats: Vec<UnreadChatRow> = Vec::new();
+        let mut waiting_chats: Vec<UnreadChatRow> = Vec::new();
 
         for (cid, meta) in &summaries {
             let ann = ann_map.get(cid).copied().unwrap_or_default();
@@ -461,33 +467,66 @@ impl CockpitStore {
                     effective_view_ns,
                 )
             };
+            let explicit_wait = !meta.is_child
+                && !archived
+                && !is_cli
+                && !meta.is_running
+                && (ann.is_wait_tagged || meta.title.contains("[WAIT]"));
+            let passive_or_done = ann.is_passive_or_done
+                || ["[DONE]", "[HOLD]", "[TODO]", "[INFO]"]
+                    .iter()
+                    .any(|b| meta.title.contains(b));
+            let auto_wait = !explicit_wait
+                && is_unread
+                && !passive_or_done
+                && !meta.is_running
+                && crate::agy_radar_parse::read_transcript_tail_signal(cid)
+                    .is_some_and(|t| t.last_speaker == "MODEL" && t.has_question);
+            let is_waiting = explicit_wait || auto_wait;
             by_id.insert(
                 cid.clone(),
                 ResolvedUnreadState {
                     is_unread,
                     marked_as_unread: ann.marked_as_unread,
+                    is_waiting,
                     last_user_view_time_ms: ann.last_user_view_time_ms,
                     last_modified_time_ms: meta.last_modified_ms,
                     archived,
                 },
             );
+            let label = if !meta.title.trim().is_empty() {
+                meta.title.trim().to_string()
+            } else {
+                cid.chars().take(12).collect()
+            };
             if is_unread {
-                let label = if !meta.title.trim().is_empty() {
-                    meta.title.trim().to_string()
-                } else {
-                    cid.chars().take(12).collect()
-                };
                 unread_chats.push(UnreadChatRow {
                     conversation_id: cid.clone(),
                     project_id: meta.project_id.clone(),
                     project_name: String::new(),
                     spine_hex: String::new(),
-                    label,
+                    label: label.clone(),
                     is_unread: true,
                     marked_as_unread: ann.marked_as_unread,
+                    is_waiting,
                     last_user_view_time_ms: ann.last_user_view_time_ms,
                     last_modified_time_ms: meta.last_modified_ms,
                     is_running: meta.is_running,
+                });
+            }
+            if is_waiting {
+                waiting_chats.push(UnreadChatRow {
+                    conversation_id: cid.clone(),
+                    project_id: meta.project_id.clone(),
+                    project_name: String::new(),
+                    spine_hex: String::new(),
+                    label,
+                    is_unread,
+                    marked_as_unread: ann.marked_as_unread,
+                    is_waiting: true,
+                    last_user_view_time_ms: ann.last_user_view_time_ms,
+                    last_modified_time_ms: meta.last_modified_ms,
+                    is_running: false,
                 });
             }
         }
@@ -498,13 +537,21 @@ impl CockpitStore {
                 .then_with(|| b.last_modified_time_ms.cmp(&a.last_modified_time_ms))
                 .then_with(|| a.conversation_id.cmp(&b.conversation_id))
         });
+        waiting_chats.sort_by(|a, b| {
+            b.last_modified_time_ms
+                .cmp(&a.last_modified_time_ms)
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
 
         let Ok(mut guard) = self.unread_state.lock() else {
             return false;
         };
-        let changed = guard.unread_chats != unread_chats || guard.by_id != by_id;
+        let changed = guard.unread_chats != unread_chats
+            || guard.waiting_chats != waiting_chats
+            || guard.by_id != by_id;
         guard.by_id = by_id;
         guard.unread_chats = unread_chats;
+        guard.waiting_chats = waiting_chats;
         changed
     }
 
@@ -549,6 +596,7 @@ impl CockpitStore {
         ResolvedUnreadState {
             is_unread,
             marked_as_unread: ann.marked_as_unread,
+            is_waiting: false,
             last_user_view_time_ms: ann.last_user_view_time_ms,
             last_modified_time_ms: effective_lmt_ns.map(|ns| ns / 1_000_000),
             archived: ann.archived,
@@ -642,10 +690,10 @@ impl CockpitStore {
 
         let recent_renames = self.load_recent_renames(crate::agy_cockpit::now_ms());
 
-        let (unread_by_id, mut unread_chats) = self
+        let (unread_by_id, mut unread_chats, mut waiting_chats) = self
             .unread_state
             .lock()
-            .map(|g| (g.by_id.clone(), g.unread_chats.clone()))
+            .map(|g| (g.by_id.clone(), g.unread_chats.clone(), g.waiting_chats.clone()))
             .unwrap_or_default();
 
         let mut active_chats: Vec<ActiveCarbonChat> = latest_burn
@@ -682,7 +730,41 @@ impl CockpitStore {
             if let Some(u) = unread_by_id.get(&row.conversation_id) {
                 row.is_unread = u.is_unread;
                 row.marked_as_unread = u.marked_as_unread;
+                row.is_waiting = u.is_waiting && !row.is_running;
                 row.last_user_view_time_ms = u.last_user_view_time_ms;
+            }
+            if !row.is_running && !row.is_waiting && row.label.contains("[WAIT]") {
+                row.is_waiting = true;
+            }
+            if !row.is_running
+                && !row.is_waiting
+                && row.is_unread
+                && row.last_turn_age_secs <= 900
+                && !["[DONE]", "[HOLD]", "[TODO]", "[INFO]"]
+                    .iter()
+                    .any(|b| row.label.contains(b))
+                && crate::agy_radar_parse::read_transcript_tail_signal(&row.conversation_id)
+                    .is_some_and(|t| t.last_speaker == "MODEL" && t.has_question)
+            {
+                row.is_waiting = true;
+                if !waiting_chats
+                    .iter()
+                    .any(|w| w.conversation_id == row.conversation_id)
+                {
+                    waiting_chats.push(UnreadChatRow {
+                        conversation_id: row.conversation_id.clone(),
+                        project_id: row.project_id.clone(),
+                        project_name: row.project_name.clone(),
+                        spine_hex: row.spine_hex.clone(),
+                        label: row.label.clone(),
+                        is_unread: true,
+                        marked_as_unread: row.marked_as_unread,
+                        is_waiting: true,
+                        last_user_view_time_ms: row.last_user_view_time_ms,
+                        last_modified_time_ms: None,
+                        is_running: false,
+                    });
+                }
             }
             decorate_proj(
                 &row.project_id,
@@ -701,12 +783,23 @@ impl CockpitStore {
             );
         }
 
+        for row in &mut waiting_chats {
+            decorate_proj(
+                &row.project_id,
+                &row.label,
+                &mut row.project_name,
+                &mut row.spine_hex,
+            );
+        }
+
         active_chats.sort_by(|a, b| {
-            b.is_running
-                .cmp(&a.is_running)
+            b.is_waiting
+                .cmp(&a.is_waiting)
+                .then_with(|| b.is_running.cmp(&a.is_running))
                 .then_with(|| a.last_turn_age_secs.cmp(&b.last_turn_age_secs))
         });
         let unread_count = unread_chats.len();
+        let waiting_count = waiting_chats.len();
 
         Ok(HudSlimSnapshot {
             server_port: self.port,
@@ -717,6 +810,8 @@ impl CockpitStore {
             active_chats,
             unread_count,
             unread_chats,
+            waiting_count,
+            waiting_chats,
         })
     }
 

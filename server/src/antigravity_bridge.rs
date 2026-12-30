@@ -357,6 +357,13 @@ impl CockpitStore {
                 self.emit("bridge_sessions_updated", &agy_pid, "stop");
             }
             self.emit("cockpit_updated", &agy_pid, &conv_id);
+        } else if ev == "PreInvocation" && !conv_id.is_empty() {
+            let st = self.clone();
+            let cid = conv_id.clone();
+            std::thread::spawn(move || {
+                let _ = st.clear_wait_status_if_present(&cid);
+            });
+            self.emit("cockpit_updated", &agy_pid, &conv_id);
         } else if ev == "SessionStart" {
             self.emit("cockpit_updated", &agy_pid, &conv_id);
         }
