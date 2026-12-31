@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-cockpit",
   "displayName": "AgyCockpit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Projects Switchboard with <15ms FTS5 search, live TODOS/SIDETRACKS sync, Attention Radar, chat color spines, and a zero-focus-steal Option A/B HUD.",
   "author": {
     "name": "silverReaperMaster",

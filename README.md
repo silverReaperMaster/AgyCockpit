@@ -142,6 +142,21 @@ AgyCockpit is built strictly on Antigravity's **supported customization surfaces
 | `open_todos` | MCP App (`global` + `aux_pane`) | Opens the interactive **Todo & Sidetracks Checklist** (auto-defaults to `~/.agy-cockpit/TODOS.md`). |
 | `open_cockpit` | MCP App (`aux_pane`) | Opens the side-pane **Attention Radar** & `⚙️ Settings`. |
 
+### Everyday Chat Commands (How Agents Interact with AgyCockpit)
+
+Once the **AgyCockpit** plugin is enabled in Antigravity, you can steer the floating HUD, focus queue, and chat spines directly from any conversation in plain English:
+
+| What You Say in Any Chat | MCP Tool Called | What Happens Immediately |
+| :--- | :--- | :--- |
+| *"Show the HUD"* / *"Open the bar"* | `set_hud(enabled: true, minimized: false)` | Launches or wakes the floating Desktop HUD (`agy-hud`) as the full bar without stealing focus. |
+| *"Minimize the HUD to a pill"* | `set_hud(enabled: true, minimized: true)` | Collapses the HUD into a compact floating pill (click anywhere on the pill to expand). |
+| *"Hide the HUD"* / *"Close the bar"* | `set_hud(enabled: false)` | Cleanly hides/exits the floating HUD and persists `hud_enabled = false` so the watchdog won't respawn it until you ask for it again. |
+| *"Add 'Ship v0.2.0' to my top todos"* / *"Check off the macOS test todo"* | `manage_todos(op: "add" \| "check" \| ...)` | Updates `TODOS.md` in `< 2 ms` and live-refreshes both the HUD Todo Drawer and in-IDE Checklist. |
+| *"Make AgyCockpit my main project"* / *"Clear main project"* | `set_main_project(project \| clear: true)` | Highlights Main Priority Project threads on the HUD Active Chats drawer and badges off-priority threads `↪ SIDE`. |
+| *"Keep this chat"* / *"Mark this chat done"* | `set_chat_status(status, topic, keep)` | Updates deterministic project color circles, lifecycle badges (`⚡[WORK]`, `📐[PLAN]`, `❓[WAIT]`, `✓[DONE]`), and `📌 keep` retention. |
+
+> **Manual Controls (Outside Chat):** Click **`⚙`** (top-right on the floating bar) or right-click the bar/tray icon to toggle **Compact Pill**, **Hide Bar**, **Reset Position**, or **Quit HUD** — or launch `~/.agy-cockpit/bin/agy-hud[.exe]` directly to wake the bar immediately.
+
 ---
 
 ## Build & Local Setup

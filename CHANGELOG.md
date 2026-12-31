@@ -2,6 +2,14 @@
 
 All notable changes to **AgyCockpit** (Windows, macOS, server, MCP Apps, and plugin) are documented in this file.
 
+## [0.2.1] - 2026-12-31
+
+### Added
+- **Everyday Chat & HUD Control Guide (`README.md`):** Documented natural-language agent commands for starting, minimizing, hiding, and closing the floating HUD (`set_hud`), managing todos (`manage_todos`), setting Main Priority Project (`set_main_project`), and updating chat lifecycle badges (`set_chat_status`), alongside manual `⚙` / right-click controls.
+
+### Fixed
+- **Windows CI Socket Determinism (`server/src/cli_ops.rs`):** Drained the full HTTP request body and called `flush()` + `shutdown(Shutdown::Write)` before closing the mock TCP socket in `http_post_classifies_401_as_http_status_not_unreachable`, eliminating Windows loopback `RST` test flakes.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
