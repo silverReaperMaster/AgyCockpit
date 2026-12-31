@@ -3,6 +3,7 @@
 
   <h1>AgyCockpit</h1>
   <p><b>Calm, OS-Level Human &harr; Agent Collaboration Suite for Google Antigravity</b></p>
+  <p><i>Built with the help of Google Gemini models.</i></p>
   <p>
     Zero-focus-steal Direct2D peripheral HUD &bull; 1-click <code>ask_architect</code> Option A/B interrupts &bull; Cross-project Switchboard &amp; <code>&lt; 15 ms</code> FTS5 search &bull; <code>&lt; 2 ms</code> live <code>TODOS.md</code> &amp; <code>SIDETRACKS.md</code> sync &bull; 10-minute token-burn radar
   </p>
@@ -146,8 +147,8 @@ AgyCockpit is built strictly on Antigravity's **supported customization surfaces
 ## Build & Local Setup
 
 ### Prerequisites
-- **Rust** (`1.88+`, edition `2024`)
-- **Windows 10 / 11** with Windows SDK (`rc.exe`) *(macOS & Linux cross-platform parity is on the roadmap)*
+- **Rust** (`1.89+`, edition `2024`)
+- **Windows 10 / 11** with Windows SDK (`rc.exe`) **or macOS 13+** (Apple Silicon / Intel with Xcode Command Line Tools) *(Linux overlay backend is on the roadmap)*
 - **Node.js** (`20+`) — *optional; `server/assets/cockpit.html` is pre-bundled, so Node is only needed if editing `server/assets/*.mjs`*
 
 ### One-Command Install (Recommended)
@@ -200,9 +201,12 @@ cd ../..
 > **Shared As-Is from Daily Use:** This tool was built first and foremost to make my own daily multi-agent engineering calmer and sharper. I'm sharing the architecture and source openly in case it helps other builders who juggle parallel agents—or anyone looking for a real-world reference combining **Antigravity Plugins + Lifecycle Hooks + SEP-1865 MCP Apps + a zero-focus-steal Direct2D HUD**.
 
 **Completed for Public Release:**
-- [x] **Zero-config project auto-discovery & security hardening:** Removed personal project UUIDs/paths, added strict `Host`/`Origin` + per-install `auth.token` loopback protection, built-in `set_chat_status` tool, opt-in hygiene, and multi-monitor/HiDPI auto-placement.
-- [x] **Native CLI lifecycle utilities:** Added `< 5 ms` `agy-cockpit-server --hook`, `--daemon` (VBScript-free), `title`, `--install`, and `--doctor`, plus MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, and GitHub Actions CI.
+- [x] **Zero-config project auto-discovery & security hardening:** Removed personal project UUIDs/paths, added strict `Host`/`Origin` + per-install `auth.token` loopback protection, RAM-only session pairing, built-in `set_chat_status` tool, opt-in hygiene, and multi-monitor/HiDPI auto-placement.
+- [x] **Native CLI lifecycle utilities & cross-OS hooks:** Added `< 5 ms` `agy-cockpit-server --hook` (wired directly in `plugin/hooks.json` for Windows, macOS, and Linux), `--daemon` (VBScript-free), `title`, `--install`, and `--doctor`, plus MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub Actions CI.
+- [x] **Native macOS `NSPanel` + CoreGraphics HUD (`hud/src/platform/macos/`):** Zero-focus-steal `NSWindowStyleMaskNonactivatingPanel` overlay and CoreGraphics/SF Pro `HudPainter` backend behind `std::sys`-style platform facades (verified live on Apple Silicon arm64).
 
 **Planned Next Steps:**
-- [ ] **macOS & Linux Core Parity (`server` + `plugin`):** Wire `notify` (`FSEvents` / `inotify`) for non-Windows file watching and replace the PowerShell hook shim on POSIX directly with `agy-cockpit-server --hook`.
-- [ ] **Cross-Platform `HudCanvas` Overlay (Stretch):** Keep Direct2D/DirectComposition on Windows while exploring an optional `tiny-skia` + `cosmic-text` backend hosted in macOS `NSPanel` (`NSWindowStyleMaskNonActivatingPanel`) and Linux `zwlr-layer-shell-v1` / X11.
+- [ ] **Linux Native Overlay (`hud/src/platform/linux/`):** Add X11 (`_NET_WM_WINDOW_TYPE_DOCK`) / Wayland (`zwlr-layer-shell-v1`) non-focus HUD backend behind the existing `platform/mod.rs` facade.
+- [ ] **Native FSEvents / `inotify` Server Watcher:** Swap the zero-crate `1.5 s` metadata poller in `server/src/platform/portable.rs` for kernel-event watchers on macOS and Linux.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full human-readable history of changes.
