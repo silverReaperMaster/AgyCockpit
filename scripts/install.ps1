@@ -61,4 +61,4 @@ if ($Autostart) {
 }
 
 Write-Host ""
-Write-Host "Next step: Open Antigravity -> Plugins Manager -> enable 'Antigravity Cockpit'."
+Write-Host "Next step: Open Antigravity -> Plugins Manager -> enable 'AgyCockpit'."

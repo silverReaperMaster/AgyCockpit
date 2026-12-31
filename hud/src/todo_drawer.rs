@@ -2,82 +2,27 @@
 //! - @file:      hud/src/todo_drawer.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Pinned toggleable `WS_EX_NOACTIVATE` Desktop HUD Todo Checklist Drawer with Direct2D vector checkboxes, bucket filters, mouse-wheel scrolling, and zero-focus-steal checkoffs.
+//!    - Summary:   Portable Desktop HUD Todo Checklist Drawer painter & Markdown cleaner with vector checkboxes, bucket filters, mouse-wheel pagination, and zero-focus-steal checkoffs.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Allows:    crate::canvas, crate::hud_actions, crate::layout, crate::state_types
+//!    - Prohibits: platform::*, windows crate, server/**, tokio, axum, webview runtimes, unsafe blocks
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Maintain WS_EX_NOACTIVATE and MA_NOACTIVATE so Monitor-1 apps and games never lose keyboard or mouse focus.
-//!    - Do:        Guard single-instance execution via CreateMutexW Local\AgyCockpitMonitor2HudSingleton.
-//!    - Never:     Never pull axum, tokio, or server crate dependencies into hud/.
+//!    - Do:        Paint exclusively through `HudPainter` and emit `HudHitBox` coordinates in DIPs so todo interactions work identically across OS backends without stealing focus.
+//!    - Never:     Never call OS APIs directly or use `.unwrap()` / `.expect()` outside `#[cfg(test)]`.
+//! 4. DATA & MUTABILITY:
+//!    - Owns:      Todo row geometry constants (`MAX_VISIBLE_TODO_ROWS`, `TODO_HEADER_H`, `TODO_ROW_H`), `clean_hud_todo_text`, `collect_filtered_todos`, and `paint_todo_drawer`.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Tests:     `cargo clippy -p agy-hud --all-targets -- -D warnings` & `cargo test -p agy-hud`
 
-use crate::d2d_renderer::{HudCanvas, Rgba, TextAlign, TextStyle, TextVAlign};
-use crate::layout::{ActiveDrawer, FlexRowRight};
-use crate::sse_client::{HudTodoItemDto, HudTodosSnapshotDto};
-use crate::win32_ffi::*;
+use crate::canvas::{HudPainter, Rect, Rgba, TextAlign, TextStyle, TextVAlign};
+use crate::hud_actions::{HudAction, HudHitBox, TodoDrawerFilter, TodoDrawerState};
+use crate::layout::FlexRowRight;
+use crate::state_types::{HudTodoItemDto, HudTodosSnapshotDto};
 
 pub const MAX_VISIBLE_TODO_ROWS: usize = 8;
 pub const TODO_HEADER_H: i32 = 36;
 pub const TODO_ROW_H: i32 = 30;
 pub const TODO_BOTTOM_PAD: i32 = 10;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TodoDrawerFilter {
-    #[default]
-    All,
-    Top,
-    Queue,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TodoDrawerState {
-    pub active: ActiveDrawer,
-    pub filter: TodoDrawerFilter,
-    pub scroll: usize,
-    pub active_chats_scroll: usize,
-    pub active_window_dropdown_open: bool,
-}
-
-impl TodoDrawerState {
-    pub fn is_open(self) -> bool {
-        self.active.is_open()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HudAction {
-    ToggleActiveChatsDrawer,
-    OpenWaitingChats,
-    OpenUnreadChats,
-    ToggleBurn10mDrawer,
-    SelectActiveChat(String),
-    ToggleActiveChatChildren(String),
-    ScrollActiveChats(i32),
-    ToggleActiveWindowDropdown,
-    SetActiveChatsWindow(u64),
-    CloseDrawer,
-    ToggleTodoDrawer,
-    SetTodoFilter(TodoDrawerFilter),
-    ScrollTodos(i32),
-    ToggleTodoItem(String),
-    CopyTodoText(String),
-    PromoteTodoItem(String),
-    DropTodoItem(String),
-    ClearDoneTodos,
-    LockFocusTodo(String, String),
-    ClearFocus,
-    OpenSpark,
-    OpenHudMenu,
-    ToggleMiniBar,
-    ToggleAskExpand,
-    ToggleTriageItem(String),
-    CloseSelectedTriage(Vec<String>),
-    ResolveAsk(String, &'static str, bool),
-}
-
-#[derive(Debug, Clone)]
-pub struct HudHitBox {
-    pub rect: RECT,
-    pub action: HudAction,
-}
 
 /// Strips Markdown link URLs `(conversation://...)` (including nested `[WORK]`/`[DONE]` chat badges), `**bold**`, and backticks so HUD checklist rows read cleanly.
 pub fn clean_hud_todo_text(raw: &str) -> String {
@@ -149,7 +94,7 @@ pub fn compute_todo_drawer_height(todos: &HudTodosSnapshotDto, filter: TodoDrawe
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_todo_drawer(
-    canvas: &HudCanvas<'_>,
+    canvas: &dyn HudPainter,
     ox: i32,
     width: i32,
     y_top: i32,
@@ -158,7 +103,6 @@ pub fn paint_todo_drawer(
     hover_idx: Option<usize>,
     hits: &mut Vec<HudHitBox>,
 ) {
-    // Subtle translucent separator line at top of drawer
     canvas.draw_line(
         (ox + 10) as f32,
         y_top as f32 + 0.5,
@@ -173,10 +117,13 @@ pub fn paint_todo_drawer(
     let max_scroll = total.saturating_sub(MAX_VISIBLE_TODO_ROWS);
     let scroll = drawer.scroll.min(max_scroll);
 
-    // Filter tabs strip
     let active_open_total = todos.top_focus.len() + todos.queue.len();
     let tabs: [(TodoDrawerFilter, String, i32); 4] = [
-        (TodoDrawerFilter::All, format!("All ({active_open_total})"), 74),
+        (
+            TodoDrawerFilter::All,
+            format!("All ({active_open_total})"),
+            74,
+        ),
         (
             TodoDrawerFilter::Top,
             format!("🔥 Top ({}/{})", todos.top_focus.len(), todos.top_cap.max(3)),
@@ -199,7 +146,7 @@ pub fn paint_todo_drawer(
     let mut cur_x = ox + 12;
     for (flt, label, btn_w) in tabs {
         let idx = hits.len();
-        let rc = RECT {
+        let rc = Rect {
             left: cur_x,
             top: hdr_y1,
             right: cur_x + btn_w,
@@ -233,12 +180,15 @@ pub fn paint_todo_drawer(
             bg,
             border,
             fg,
-            if active { TextStyle::Bold } else { TextStyle::Small },
+            if active {
+                TextStyle::Bold
+            } else {
+                TextStyle::Small
+            },
         );
         cur_x += btn_w + 5;
     }
 
-    // Right controls on filter bar via FlexRowRight: [+ Add Todo], [Clear Done], [▲][▼]
     let mut rrow = FlexRowRight::new(ox + width - 12, hdr_y1, hdr_y2, 6);
 
     let idx_add = hits.len();
@@ -338,7 +288,7 @@ pub fn paint_todo_drawer(
     let rows_top = y_top + TODO_HEADER_H;
     if items.is_empty() {
         canvas.draw_text(
-            RECT {
+            Rect {
                 left: ox + 16,
                 top: rows_top,
                 right: ox + width - 16,
@@ -355,6 +305,7 @@ pub fn paint_todo_drawer(
         return;
     }
 
+    let fallback_sky = Rgba::from_u8(56, 189, 248, 1.0);
     for (row_vis_idx, item) in items
         .into_iter()
         .skip(scroll)
@@ -364,7 +315,6 @@ pub fn paint_todo_drawer(
         let ry1 = rows_top + (row_vis_idx as i32) * TODO_ROW_H;
         let ry2 = ry1 + TODO_ROW_H - 2;
 
-        // Clean row text & clipboard payload (strips markdown URLs/bold, keeps [Project] prefix)
         let clean = clean_hud_todo_text(&item.text);
         let show_proj = !item.project_name.is_empty()
             && item.project_name != "Personal Queue"
@@ -381,9 +331,8 @@ pub fn paint_todo_drawer(
             ox + width - 130
         };
 
-        // Checkbox-only hitbox
         let idx_chk = hits.len();
-        let rc_chk_zone = RECT {
+        let rc_chk_zone = Rect {
             left: ox + 14,
             top: ry1 + 2,
             right: ox + 40,
@@ -395,9 +344,8 @@ pub fn paint_todo_drawer(
         });
         let chk_hovered = hover_idx == Some(idx_chk);
 
-        // Text-body hitbox -> 1-click Copy to Clipboard
         let idx_text = hits.len();
-        let rc_text_zone = RECT {
+        let rc_text_zone = Rect {
             left: ox + 42,
             top: ry1,
             right: text_right,
@@ -417,7 +365,7 @@ pub fn paint_todo_drawer(
             Rgba::from_u8(15, 22, 35, 0.35)
         };
         canvas.fill_rounded_rect(
-            RECT {
+            Rect {
                 left: ox + 10,
                 top: ry1,
                 right: ox + width - 10,
@@ -427,10 +375,9 @@ pub fn paint_todo_drawer(
             row_bg,
         );
 
-        // 3px rounded project color spine on left of row
-        let spine_col = Rgba::from_colorref(parse_hex_color(&item.spine_hex, rgb(56, 189, 248)), 0.95);
+        let spine_col = Rgba::from_hex(&item.spine_hex, fallback_sky, 0.95);
         canvas.fill_rounded_rect(
-            RECT {
+            Rect {
                 left: ox + 11,
                 top: ry1 + 3,
                 right: ox + 14,
@@ -440,8 +387,7 @@ pub fn paint_todo_drawer(
             spine_col,
         );
 
-        // Vector checkbox (16x16)
-        let chk_rc = RECT {
+        let chk_rc = Rect {
             left: ox + 20,
             top: ry1 + 6,
             right: ox + 36,
@@ -474,7 +420,7 @@ pub fn paint_todo_drawer(
             TextStyle::Small
         };
         canvas.draw_text(
-            RECT {
+            Rect {
                 left: ox + 44,
                 top: ry1,
                 right: text_right - 4,
@@ -489,7 +435,6 @@ pub fn paint_todo_drawer(
             true,
         );
 
-        // Right quick action buttons via FlexRowRight: [🎯] [🔥] [📋] [✕]
         let mut arow = FlexRowRight::new(ox + width - 14, ry1 + 3, ry2 - 3, 4);
 
         let idx_drop = hits.len();

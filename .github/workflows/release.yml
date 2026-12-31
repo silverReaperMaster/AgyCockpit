@@ -67,3 +67,58 @@ jobs:
             AgyCockpit-*-windows-x64.zip
             SHA256SUMS.txt
           generate_release_notes: true
+
+  release-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace (macOS)
+        run: cargo test --workspace
+
+      - name: Build release binaries (macOS)
+        run: cargo build --release --workspace
+
+      - name: Package macOS release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then TAG="dev"; fi
+          PKG="AgyCockpit-${TAG}-macos-arm64"
+          STAGE="${RUNNER_TEMP}/${PKG}"
+          mkdir -p "${STAGE}"
+          cp target/release/agy-cockpit-server "${STAGE}/"
+          cp target/release/agy-hud "${STAGE}/"
+          cp -R assets examples plugin scripts "${STAGE}/"
+          cp README.md LICENSE CHANGELOG.md "${STAGE}/"
+          chmod +x "${STAGE}/agy-cockpit-server" "${STAGE}/agy-hud" "${STAGE}/plugin/hooks/agy_cockpit_hook.sh"
+          cat > "${STAGE}/plugin/hooks.json" <<'EOF'
+          {
+            "agy-cockpit-lifecycle-and-autostart": {
+              "enabled": true,
+              "SessionStart": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }],
+              "PreInvocation": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }],
+              "PostToolUse": [{
+                "matcher": "edit_file|write_file",
+                "hooks": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }]
+              }],
+              "Stop": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }]
+            }
+          }
+          EOF
+          tar -C "${RUNNER_TEMP}" -czf "${GITHUB_WORKSPACE}/${PKG}.tar.gz" "${PKG}"
+          shasum -a 256 "${PKG}.tar.gz" > "SHA256SUMS-macos-arm64.txt"
+
+      - name: Upload macOS release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            AgyCockpit-*-macos-arm64.tar.gz
+            SHA256SUMS-macos-arm64.txt
+          generate_release_notes: true

@@ -2,13 +2,20 @@
 //! - @file:      server/src/store.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Machine-local `CockpitStore` (`~/.agy-cockpit/cockpit.db`), SSE broadcaster, LS pairing store,
+//!    - Core `CockpitStore` state container: `~/.agy-cockpit/cockpit.db` SQLite connection helpers, 256-bit `auth.token` & single-use UI launch tickets, RAM-only `LsPairing` session holder, legacy `ls_pairing` table scrubber, and SSE event broadcaster.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `CockpitStore`, `LsPairing`, `SseEvent`, `load_or_create_auth_token`, `default_cockpit_db_path`, RAM-only LS credential resolution, and LS digest diff emission.
+//!    - Excludes: `.pbtxt` unread state correlation and `hud_state.json` snapshot persistence (`store_hud.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Hold `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` strictly in process RAM (`Mutex<Option<LsPairing>>`); never write them to `cockpit.db` or serialize/log raw nonces.
+//!    - On `CockpitStore::init`, idempotently `DROP TABLE IF EXISTS ls_pairing` and `ls_pairings` (+ `VACUUM` when present) so no legacy token bytes remain on disk.
+//! 4. DATA & MUTABILITY:
+//!    - Thread-safe `Clone` handle backed by `Arc<Mutex<...>>` for ephemeral RAM state and short-lived WAL-mode `rusqlite::Connection` handles for local preferences/projects/asks.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and RAM-only nonce + legacy SQLite scrubbing unit tests.
 
-use std::collections::HashMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,45 +26,64 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::agy_annotations::{
-    AnnotationCache, ResolvedUnreadState, UnreadChatRow, annotations_dir_path, compute_is_unread,
-};
-use crate::agy_cockpit::{AgyCockpitHub, AskArchitectCard, CockpitFocusState};
-use crate::agy_radar_parse::{list_ls_conversations_paged, summaries_db_path};
-use crate::agy_todos::CockpitTodosSnapshot;
+use crate::agy_annotations::AnnotationCache;
+use crate::agy_cockpit::AgyCockpitHub;
+use crate::agy_radar_parse::list_ls_conversations_paged;
 use crate::agy_token_burn::{
-    ActiveCarbonChat, DEFAULT_ACTIVE_WINDOW_MINS, DEFAULT_CARBON_CHAT_CAP, HudTokenBurnDto,
-    TokenBurnCache, TokenBurnSnapshot, load_summary_meta_map, normalize_active_window_mins,
+    DEFAULT_ACTIVE_WINDOW_MINS, DEFAULT_CARBON_CHAT_CAP, TokenBurnCache, TokenBurnSnapshot,
+    normalize_active_window_mins,
 };
-use crate::antigravity_bridge::{BridgeHub, resolve_default_project_spine};
+use crate::antigravity_bridge::BridgeHub;
 use crate::antigravity_rpc::call_conversation_service;
+use crate::platform::{fill_os_random, set_owner_only_dir, set_owner_only_file};
+use crate::store_hud::CachedUnreadState;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HudSlimSnapshot {
-    #[serde(default)]
-    pub server_port: u16,
-    pub focus: CockpitFocusState,
-    pub asks: Vec<AskArchitectCard>,
-    pub todos: CockpitTodosSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_burn: Option<HudTokenBurnDto>,
-    #[serde(default)]
-    pub active_chats: Vec<ActiveCarbonChat>,
-    #[serde(default)]
-    pub unread_count: usize,
-    #[serde(default)]
-    pub unread_chats: Vec<UnreadChatRow>,
-    #[serde(default)]
-    pub waiting_count: usize,
-    #[serde(default)]
-    pub waiting_chats: Vec<UnreadChatRow>,
+pub use crate::store_hud::HudSlimSnapshot;
+
+const MAX_RAM_LS_SLOTS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LsPairingSlot {
+    pub slot_key: String,
+    pub ls_address: String,
+    pub csrf_token: String,
+    pub agy_project_id: String,
+    pub updated_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Default)]
-struct CachedUnreadState {
-    by_id: HashMap<String, ResolvedUnreadState>,
-    unread_chats: Vec<UnreadChatRow>,
-    waiting_chats: Vec<UnreadChatRow>,
+impl fmt::Debug for LsPairingSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LsPairingSlot")
+            .field("slot_key", &self.slot_key)
+            .field("ls_address", &self.ls_address)
+            .field("csrf_token", &"[REDACTED]")
+            .field("agy_project_id", &self.agy_project_id)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish()
+    }
+}
+
+/// Ephemeral RAM-only holder for `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`.
+/// Intentionally omits `Serialize`/`Deserialize` and redacts `csrf_token` in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LsPairing {
+    pub ls_address: String,
+    csrf_token: String,
+    pub agy_project_id: String,
+    pub updated_at_ms: u64,
+    pub(crate) slots: Vec<LsPairingSlot>,
+}
+
+impl fmt::Debug for LsPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LsPairing")
+            .field("ls_address", &self.ls_address)
+            .field("csrf_token", &"[REDACTED]")
+            .field("agy_project_id", &self.agy_project_id)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field("slots_len", &self.slots.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,81 +99,27 @@ pub struct SseEvent {
 
 #[derive(Clone)]
 pub struct CockpitStore {
-    db_path: PathBuf,
+    pub(crate) db_path: PathBuf,
     pub(crate) cockpit: AgyCockpitHub,
     pub(crate) bridge: BridgeHub,
+    pub(crate) ls_pairing: Arc<Mutex<Option<LsPairing>>>,
     pub(crate) token_burn: TokenBurnCache,
     pub(crate) annotations: AnnotationCache,
-    unread_state: Arc<Mutex<CachedUnreadState>>,
+    pub(crate) unread_state: Arc<Mutex<CachedUnreadState>>,
     pub(crate) boot_id: Arc<str>,
     pub(crate) auth_token: Arc<str>,
     pub(crate) ui_cookie_token: Arc<str>,
     pub(crate) ui_tickets: Arc<Mutex<Vec<(String, u64)>>>,
     pub(crate) port: u16,
     sse_tx: broadcast::Sender<SseEvent>,
-    last_hud_json: Arc<Mutex<String>>,
+    pub(crate) last_hud_json: Arc<Mutex<String>>,
     last_ls_digest: Arc<Mutex<Option<u64>>>,
-    hud_writer_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+    pub(crate) hud_writer_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
 }
-
-#[cfg(unix)]
-pub(crate) fn set_owner_only_dir(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_owner_only_dir(_path: &Path) {}
-
-#[cfg(unix)]
-pub(crate) fn set_owner_only_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_owner_only_file(_path: &Path) {}
 
 fn generate_hex_token_32() -> String {
     let mut bytes = [0u8; 32];
-    let mut filled = false;
-
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = fs::File::open("/dev/urandom")
-            && f.read_exact(&mut bytes).is_ok()
-        {
-            filled = true;
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        unsafe extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut std::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
-        }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status == 0 {
-            filled = true;
-        }
-    }
-
-    if !filled {
+    if !fill_os_random(&mut bytes) {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
         let nanos = SystemTime::now()
@@ -237,6 +209,7 @@ impl CockpitStore {
             db_path,
             cockpit: AgyCockpitHub::new(),
             bridge: BridgeHub::new(),
+            ls_pairing: Arc::new(Mutex::new(None)),
             token_burn: TokenBurnCache::new(),
             annotations: AnnotationCache::new(),
             unread_state: Arc::new(Mutex::new(CachedUnreadState::default())),
@@ -251,9 +224,128 @@ impl CockpitStore {
             hud_writer_tx: Arc::new(Mutex::new(None)),
         };
         store.init_cockpit_schema()?;
-        store.init_ls_pairing_schema()?;
+        store.scrub_legacy_ls_pairing_tables()?;
         set_owner_only_file(&store.db_path);
         Ok(store)
+    }
+
+    /// Idempotently drops any legacy `ls_pairing` / `ls_pairings` tables from `cockpit.db`
+    /// and compacts freed pages when a legacy table was present so zero token bytes remain on disk.
+    fn scrub_legacy_ls_pairing_tables(&self) -> Result<(), String> {
+        let conn = self.open_local_conn()?;
+        let legacy_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ls_pairing', 'ls_pairings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS ls_pairing;
+             DROP TABLE IF EXISTS ls_pairings;",
+        )
+        .map_err(|e| format!("Failed scrubbing legacy ls_pairing tables: {e}"))?;
+        if legacy_tables > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        }
+        Ok(())
+    }
+
+    /// Stores or updates the ephemeral `ConversationService` loopback address and CSRF nonce strictly in RAM.
+    pub(crate) fn upsert_ls_pairing(
+        &self,
+        slot_key: &str,
+        ls_address: &str,
+        csrf_token: &str,
+        agy_project_id: &str,
+        updated_at_ms: u64,
+    ) {
+        let clean_addr = ls_address.trim();
+        let clean_tok = csrf_token.trim();
+        if clean_addr.is_empty() || clean_tok.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.ls_pairing.lock() else {
+            return;
+        };
+        let mut slots = guard
+            .as_ref()
+            .map(|p| p.slots.clone())
+            .unwrap_or_default();
+        slots.retain(|s| s.slot_key != slot_key);
+        slots.insert(
+            0,
+            LsPairingSlot {
+                slot_key: slot_key.to_string(),
+                ls_address: clean_addr.to_string(),
+                csrf_token: clean_tok.to_string(),
+                agy_project_id: agy_project_id.trim().to_string(),
+                updated_at_ms,
+            },
+        );
+        slots.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+        slots.truncate(MAX_RAM_LS_SLOTS);
+
+        *guard = Some(LsPairing {
+            ls_address: clean_addr.to_string(),
+            csrf_token: clean_tok.to_string(),
+            agy_project_id: agy_project_id.trim().to_string(),
+            updated_at_ms,
+            slots,
+        });
+    }
+
+    /// Returns `(paired_projects_count, candidates[(ls_address, csrf_token, updated_at_ms)])` strictly from RAM.
+    pub(crate) fn ls_pairing_candidates_for_status(&self) -> (usize, Vec<(String, String, u64)>) {
+        let Ok(guard) = self.ls_pairing.lock() else {
+            return (0, Vec::new());
+        };
+        let Some(pairing) = guard.as_ref() else {
+            return (0, Vec::new());
+        };
+        let count = pairing.slots.len().max(1);
+        let rows = pairing
+            .slots
+            .iter()
+            .take(5)
+            .map(|s| (s.ls_address.clone(), s.csrf_token.clone(), s.updated_at_ms))
+            .collect();
+        (count, rows)
+    }
+
+    /// Returns the freshest reachable `(ls_address, csrf_token)` held in process RAM (`Mutex<Option<LsPairing>>`).
+    pub(crate) fn load_latest_ls_credentials(&self) -> Option<(String, String)> {
+        let candidates: Vec<(String, String)> = {
+            let guard = self.ls_pairing.lock().ok()?;
+            let pairing = guard.as_ref()?;
+            if pairing.slots.is_empty() {
+                vec![(pairing.ls_address.clone(), pairing.csrf_token.clone())]
+            } else {
+                pairing
+                    .slots
+                    .iter()
+                    .take(5)
+                    .map(|s| (s.ls_address.clone(), s.csrf_token.clone()))
+                    .collect()
+            }
+        };
+        if candidates.len() <= 1 {
+            return candidates.into_iter().next();
+        }
+        for (addr, tok) in &candidates {
+            if call_conversation_service(
+                addr,
+                tok,
+                "ListConversations",
+                &json!({ "pageSize": 1 }),
+                500,
+            )
+            .is_ok()
+            {
+                return Some((addr.clone(), tok.clone()));
+            }
+        }
+        candidates.into_iter().next()
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -264,8 +356,8 @@ impl CockpitStore {
             .to_path_buf()
     }
 
-    /// Mints a short-lived (30s) single-use launch ticket for opening standalone browser UI views
-    /// without ever exposing `auth.token` in URLs or browser history.
+    /// Mints a short-lived (`30 s`) single-use launch ticket for opening standalone browser UI views
+    /// without exposing `auth.token` in URLs or browser history.
     pub fn issue_ui_ticket(&self) -> String {
         let now = crate::agy_cockpit::now_ms();
         let ticket = generate_hex_token_32();
@@ -329,57 +421,13 @@ impl CockpitStore {
         self.open_local_conn()
     }
 
-    fn init_ls_pairing_schema(&self) -> Result<(), String> {
-        let conn = self.open_local_conn()?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ls_pairings (
-                slot_key TEXT PRIMARY KEY,
-                ls_address TEXT NOT NULL DEFAULT '',
-                csrf_token TEXT NOT NULL DEFAULT '',
-                agy_project_id TEXT NOT NULL DEFAULT '',
-                updated_at_ms INTEGER NOT NULL DEFAULT 0
-            );",
-        )
-        .map_err(|e| format!("Failed initializing ls_pairings table: {e}"))?;
-        Ok(())
-    }
-
-    /// Returns the freshest reachable `(ls_address, csrf_token)` stored in `ls_pairings`.
-    pub(crate) fn load_latest_ls_credentials(&self) -> Result<Option<(String, String)>, String> {
-        let conn = self.open_local_read_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT ls_address, csrf_token FROM ls_pairings
-                 WHERE ls_address != '' AND csrf_token != ''
-                 ORDER BY updated_at_ms DESC LIMIT 5",
-            )
-            .map_err(|e| e.to_string())?;
-        let candidates: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
-
-        for (addr, tok) in &candidates {
-            if call_conversation_service(
-                addr,
-                tok,
-                "ListConversations",
-                &json!({ "pageSize": 1 }),
-                500,
-            )
-            .is_ok()
-            {
-                return Ok(Some((addr.clone(), tok.clone())));
-            }
-        }
-        Ok(candidates.into_iter().next())
-    }
-
     pub fn get_carbon_chat_cap(&self) -> usize {
         self.load_cockpit_prefs_map()
             .ok()
-            .and_then(|m| m.get("carbon_chat_cap").and_then(|v| v.parse::<usize>().ok()))
+            .and_then(|m| {
+                m.get("carbon_chat_cap")
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
             .map(|v| v.clamp(1, 10))
             .unwrap_or(DEFAULT_CARBON_CHAT_CAP)
     }
@@ -387,7 +435,10 @@ impl CockpitStore {
     pub fn get_active_window_mins(&self) -> u64 {
         self.load_cockpit_prefs_map()
             .ok()
-            .and_then(|m| m.get("active_window_mins").and_then(|v| v.parse::<u64>().ok()))
+            .and_then(|m| {
+                m.get("active_window_mins")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
             .map(normalize_active_window_mins)
             .unwrap_or(DEFAULT_ACTIVE_WINDOW_MINS)
     }
@@ -431,178 +482,6 @@ impl CockpitStore {
         snap
     }
 
-    /// Incrementally updates `.pbtxt` read/unread state correlated against read-only `conversation_summaries.db`.
-    /// Pass `Some(ids)` on targeted `ReadDirectoryChangesW` hits so only the modified `.pbtxt` file(s) are stat'd.
-    /// Pass `None` on boot / overflow / periodic sync to sweep modified `.pbtxt` entries via `(len, mtime_ns)`.
-    pub(crate) fn refresh_unread_state(&self, dirty_ids: Option<&[String]>) -> bool {
-        let ann_dir = annotations_dir_path();
-        match dirty_ids {
-            Some(ids) => self.annotations.refresh_dirty(&ann_dir, ids),
-            None => self.annotations.refresh_all_dir(&ann_dir),
-        }
-        let summaries = load_summary_meta_map(&summaries_db_path());
-        let ann_map = self.annotations.snapshot_map();
-
-        let mut by_id: HashMap<String, ResolvedUnreadState> = HashMap::with_capacity(summaries.len());
-        let mut unread_chats: Vec<UnreadChatRow> = Vec::new();
-        let mut waiting_chats: Vec<UnreadChatRow> = Vec::new();
-
-        for (cid, meta) in &summaries {
-            let ann = ann_map.get(cid).copied().unwrap_or_default();
-            let archived = meta.archived || ann.archived;
-            let is_cli = meta.source == "CORTEX_TRAJECTORY_SOURCE_CLI"
-                || meta.project_id == "default-cli-project";
-            // UI / scheduled Desktop chats with an annotation `.pbtxt` and >=1 step that have never
-            // been opened yet lack `last_user_view_time` (protobuf default 0 -> unread once idle).
-            let effective_view_ns = ann.last_user_view_time_ns.or_else(|| {
-                (ann.file_exists && !is_cli && meta.step_count > 0).then_some(0)
-            });
-            let is_unread = if meta.is_child || archived || is_cli || (meta.is_running && !ann.marked_as_unread) {
-                false
-            } else {
-                compute_is_unread(
-                    ann.marked_as_unread,
-                    &meta.raw_status,
-                    meta.last_modified_ns,
-                    effective_view_ns,
-                )
-            };
-            let explicit_wait = !meta.is_child
-                && !archived
-                && !is_cli
-                && !meta.is_running
-                && (ann.is_wait_tagged || meta.title.contains("[WAIT]"));
-            let passive_or_done = ann.is_passive_or_done
-                || ["[DONE]", "[HOLD]", "[TODO]", "[INFO]"]
-                    .iter()
-                    .any(|b| meta.title.contains(b));
-            let auto_wait = !explicit_wait
-                && is_unread
-                && !passive_or_done
-                && !meta.is_running
-                && crate::agy_radar_parse::read_transcript_tail_signal(cid)
-                    .is_some_and(|t| t.last_speaker == "MODEL" && t.has_question);
-            let is_waiting = explicit_wait || auto_wait;
-            by_id.insert(
-                cid.clone(),
-                ResolvedUnreadState {
-                    is_unread,
-                    marked_as_unread: ann.marked_as_unread,
-                    is_waiting,
-                    last_user_view_time_ms: ann.last_user_view_time_ms,
-                    last_modified_time_ms: meta.last_modified_ms,
-                    archived,
-                },
-            );
-            let label = if !meta.title.trim().is_empty() {
-                meta.title.trim().to_string()
-            } else {
-                cid.chars().take(12).collect()
-            };
-            if is_unread {
-                unread_chats.push(UnreadChatRow {
-                    conversation_id: cid.clone(),
-                    project_id: meta.project_id.clone(),
-                    project_name: String::new(),
-                    spine_hex: String::new(),
-                    label: label.clone(),
-                    is_unread: true,
-                    marked_as_unread: ann.marked_as_unread,
-                    is_waiting,
-                    last_user_view_time_ms: ann.last_user_view_time_ms,
-                    last_modified_time_ms: meta.last_modified_ms,
-                    is_running: meta.is_running,
-                });
-            }
-            if is_waiting {
-                waiting_chats.push(UnreadChatRow {
-                    conversation_id: cid.clone(),
-                    project_id: meta.project_id.clone(),
-                    project_name: String::new(),
-                    spine_hex: String::new(),
-                    label,
-                    is_unread,
-                    marked_as_unread: ann.marked_as_unread,
-                    is_waiting: true,
-                    last_user_view_time_ms: ann.last_user_view_time_ms,
-                    last_modified_time_ms: meta.last_modified_ms,
-                    is_running: false,
-                });
-            }
-        }
-
-        unread_chats.sort_by(|a, b| {
-            b.marked_as_unread
-                .cmp(&a.marked_as_unread)
-                .then_with(|| b.last_modified_time_ms.cmp(&a.last_modified_time_ms))
-                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
-        });
-        waiting_chats.sort_by(|a, b| {
-            b.last_modified_time_ms
-                .cmp(&a.last_modified_time_ms)
-                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
-        });
-
-        let Ok(mut guard) = self.unread_state.lock() else {
-            return false;
-        };
-        let changed = guard.unread_chats != unread_chats
-            || guard.waiting_chats != waiting_chats
-            || guard.by_id != by_id;
-        guard.by_id = by_id;
-        guard.unread_chats = unread_chats;
-        guard.waiting_chats = waiting_chats;
-        changed
-    }
-
-    /// Returns cached read/unread state for `conv_id` without touching disk (sub-microsecond).
-    pub(crate) fn cached_unread_for(&self, conv_id: &str) -> ResolvedUnreadState {
-        self.unread_state
-            .lock()
-            .ok()
-            .and_then(|g| g.by_id.get(conv_id).copied())
-            .unwrap_or_default()
-    }
-
-    /// Evaluates live read/unread state directly against `(len, mtime_ns)`-cached `.pbtxt` + summary metadata
-    /// (used by auto-archive safety guards so stale cache state can never archive a newly unread chat).
-    pub(crate) fn resolve_live_unread(
-        &self,
-        conv_id: &str,
-        summary_status: Option<&str>,
-        summary_lmt_ns: Option<i64>,
-        fallback_ls_status: &str,
-        fallback_ls_update_ns: Option<i64>,
-    ) -> ResolvedUnreadState {
-        let ann = self.annotations.get_for_id(&annotations_dir_path(), conv_id);
-        let raw_status = summary_status
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback_ls_status);
-        let effective_lmt_ns = match (summary_lmt_ns, fallback_ls_update_ns) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let effective_view_ns = ann
-            .last_user_view_time_ns
-            .or_else(|| ann.file_exists.then_some(0));
-        let is_unread = compute_is_unread(
-            ann.marked_as_unread,
-            raw_status,
-            effective_lmt_ns,
-            effective_view_ns,
-        );
-        ResolvedUnreadState {
-            is_unread,
-            marked_as_unread: ann.marked_as_unread,
-            is_waiting: false,
-            last_user_view_time_ms: ann.last_user_view_time_ms,
-            last_modified_time_ms: effective_lmt_ns.map(|ns| ns / 1_000_000),
-            archived: ann.archived,
-        }
-    }
-
     pub fn refresh_token_burn_tick(&self) -> (TokenBurnSnapshot, bool) {
         let unread_changed = self.refresh_unread_state(None);
         let cap = self.get_carbon_chat_cap();
@@ -616,278 +495,6 @@ impl CockpitStore {
 
     pub fn has_sse_subscribers(&self) -> bool {
         self.sse_tx.receiver_count() > 0
-    }
-
-    /// Always derives from `self.db_path.parent()` so unit tests using temp DB dirs stay 100% isolated from `~/.agy-cockpit/hud_state.json`.
-    pub fn hud_state_path(&self) -> PathBuf {
-        self.db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("hud_state.json")
-    }
-
-    fn infer_spine_hex_from_label(label: &str) -> &'static str {
-        match label.trim_start().chars().next() {
-            Some('🔵') => "#38bdf8",
-            Some('🟠') => "#f97316",
-            Some('🔴') => "#ef4444",
-            Some('🟢') => "#22c55e",
-            Some('🟣') => "#a855f7",
-            Some('🟡') => "#eab308",
-            Some('🟤') => "#d97706",
-            _ => "#38bdf8",
-        }
-    }
-
-    /// Loads non-expired chat rename records (`recent-renames.json`, 10-minute TTL).
-    fn load_recent_renames(&self, now_ms: u64) -> std::collections::HashMap<String, String> {
-        const TTL_MS: u64 = 600_000; // 10 minutes
-        let mut out = std::collections::HashMap::new();
-        let path = self.recent_renames_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return out;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return out;
-        };
-        let Some(map) = val.as_object() else {
-            return out;
-        };
-        for (conv_id, entry) in map {
-            let renamed_at = entry
-                .get("renamed_at_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if renamed_at > 0 && now_ms.saturating_sub(renamed_at) <= TTL_MS {
-                let prev = entry
-                    .get("prev_title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let next = entry
-                    .get("new_title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !next.is_empty() && !crate::agy_radar_parse::topic_changed(prev, next) {
-                    continue;
-                }
-                out.insert(conv_id.clone(), prev.to_string());
-            }
-        }
-        out
-    }
-
-    pub fn build_hud_slim_snapshot(&self) -> Result<HudSlimSnapshot, String> {
-        let fast = self.build_fast_todos_snapshot(None)?;
-        let latest_burn = self.token_burn.latest();
-        let token_burn = latest_burn.as_ref().map(HudTokenBurnDto::from);
-
-        let proj_map: std::collections::HashMap<&str, (&str, &str)> = fast
-            .projects
-            .iter()
-            .map(|p| (p.agy_project_id.as_str(), (p.name.as_str(), p.spine_hex.as_str())))
-            .collect();
-
-        let recent_renames = self.load_recent_renames(crate::agy_cockpit::now_ms());
-
-        let (unread_by_id, mut unread_chats, mut waiting_chats) = self
-            .unread_state
-            .lock()
-            .map(|g| (g.by_id.clone(), g.unread_chats.clone(), g.waiting_chats.clone()))
-            .unwrap_or_default();
-
-        let mut active_chats: Vec<ActiveCarbonChat> = latest_burn
-            .map(|b| b.active_chats)
-            .unwrap_or_default();
-
-        let decorate_proj = |pid: &str, label: &str, project_name: &mut String, spine_hex: &mut String| {
-            let (def_name, _, def_hex) = resolve_default_project_spine(pid);
-            if let Some(&(pname, phex)) = proj_map.get(pid) {
-                if project_name.is_empty() && !pname.is_empty() {
-                    *project_name = pname.to_string();
-                }
-                if spine_hex.is_empty() && !phex.is_empty() {
-                    *spine_hex = phex.to_string();
-                }
-            } else if project_name.is_empty() && !def_name.is_empty() {
-                *project_name = def_name.to_string();
-            }
-            if spine_hex.is_empty() {
-                let hex = if !pid.trim().is_empty() {
-                    def_hex
-                } else {
-                    Self::infer_spine_hex_from_label(label)
-                };
-                *spine_hex = hex.to_string();
-            }
-        };
-
-        for row in &mut active_chats {
-            if let Some(prev) = recent_renames.get(&row.conversation_id) {
-                row.recently_renamed = true;
-                row.prev_label = prev.clone();
-            }
-            if let Some(u) = unread_by_id.get(&row.conversation_id) {
-                row.is_unread = u.is_unread;
-                row.marked_as_unread = u.marked_as_unread;
-                row.is_waiting = u.is_waiting && !row.is_running;
-                row.last_user_view_time_ms = u.last_user_view_time_ms;
-            }
-            if !row.is_running && !row.is_waiting && row.label.contains("[WAIT]") {
-                row.is_waiting = true;
-            }
-            if !row.is_running
-                && !row.is_waiting
-                && row.is_unread
-                && row.last_turn_age_secs <= 900
-                && !["[DONE]", "[HOLD]", "[TODO]", "[INFO]"]
-                    .iter()
-                    .any(|b| row.label.contains(b))
-                && crate::agy_radar_parse::read_transcript_tail_signal(&row.conversation_id)
-                    .is_some_and(|t| t.last_speaker == "MODEL" && t.has_question)
-            {
-                row.is_waiting = true;
-                if !waiting_chats
-                    .iter()
-                    .any(|w| w.conversation_id == row.conversation_id)
-                {
-                    waiting_chats.push(UnreadChatRow {
-                        conversation_id: row.conversation_id.clone(),
-                        project_id: row.project_id.clone(),
-                        project_name: row.project_name.clone(),
-                        spine_hex: row.spine_hex.clone(),
-                        label: row.label.clone(),
-                        is_unread: true,
-                        marked_as_unread: row.marked_as_unread,
-                        is_waiting: true,
-                        last_user_view_time_ms: row.last_user_view_time_ms,
-                        last_modified_time_ms: None,
-                        is_running: false,
-                    });
-                }
-            }
-            decorate_proj(
-                &row.project_id,
-                &row.label,
-                &mut row.project_name,
-                &mut row.spine_hex,
-            );
-        }
-
-        for row in &mut unread_chats {
-            decorate_proj(
-                &row.project_id,
-                &row.label,
-                &mut row.project_name,
-                &mut row.spine_hex,
-            );
-        }
-
-        for row in &mut waiting_chats {
-            decorate_proj(
-                &row.project_id,
-                &row.label,
-                &mut row.project_name,
-                &mut row.spine_hex,
-            );
-        }
-
-        active_chats.sort_by(|a, b| {
-            b.is_waiting
-                .cmp(&a.is_waiting)
-                .then_with(|| b.is_running.cmp(&a.is_running))
-                .then_with(|| a.last_turn_age_secs.cmp(&b.last_turn_age_secs))
-        });
-        let unread_count = unread_chats.len();
-        let waiting_count = waiting_chats.len();
-
-        Ok(HudSlimSnapshot {
-            server_port: self.port,
-            focus: fast.focus,
-            asks: fast.asks,
-            todos: fast.todos,
-            token_burn,
-            active_chats,
-            unread_count,
-            unread_chats,
-            waiting_count,
-            waiting_chats,
-        })
-    }
-
-    pub fn write_hud_state_if_changed(&self) -> Result<bool, String> {
-        let snap = self.build_hud_slim_snapshot()?;
-        let json = serde_json::to_string(&snap).map_err(|e| e.to_string())?;
-        if self
-            .last_hud_json
-            .lock()
-            .ok()
-            .is_some_and(|prev| *prev == json)
-            && self.hud_state_path().is_file()
-        {
-            return Ok(false);
-        }
-
-        let dest = self.hud_state_path();
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = dest.with_extension(format!("json.tmp.{}", std::process::id()));
-
-        let mut last_err = String::new();
-        let mut wrote = false;
-        for attempt in 0..4 {
-            match fs::write(&tmp, json.as_bytes()).and_then(|()| fs::rename(&tmp, &dest)) {
-                Ok(()) => {
-                    wrote = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    if fs::write(&dest, json.as_bytes()).is_ok() {
-                        let _ = fs::remove_file(&tmp);
-                        wrote = true;
-                        break;
-                    }
-                    let _ = fs::remove_file(&tmp);
-                    if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
-        }
-        if !wrote {
-            return Err(format!("Failed writing {}: {last_err}", dest.display()));
-        }
-        set_owner_only_file(&dest);
-        if let Ok(mut prev) = self.last_hud_json.lock() {
-            *prev = json;
-        }
-        Ok(true)
-    }
-
-    pub fn start_hud_state_writer(&self) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        if let Ok(mut slot) = self.hud_writer_tx.lock() {
-            *slot = Some(tx);
-        }
-        let st = self.clone();
-        std::thread::spawn(move || {
-            while rx.recv().is_ok() {
-                // Coalesce rapid bursts within 25 ms into a single atomic write.
-                std::thread::sleep(Duration::from_millis(25));
-                while rx.try_recv().is_ok() {}
-                let _ = st.write_hud_state_if_changed();
-            }
-        });
-    }
-
-    fn queue_hud_state_write(&self) {
-        if let Ok(slot) = self.hud_writer_tx.lock()
-            && let Some(tx) = slot.as_ref()
-        {
-            let _ = tx.try_send(());
-        }
     }
 
     /// Lightweight LS conversation digest diff (runs only when SSE clients are subscribed); emits `cockpit_updated` only on real changes.
@@ -930,7 +537,9 @@ impl CockpitStore {
                         .join(",")
                 })
                 .unwrap_or_default();
-            entries.push(format!("{id}|{title}|{tags}|{pinned}|{archived}|{run_state}"));
+            entries.push(format!(
+                "{id}|{title}|{tags}|{pinned}|{archived}|{run_state}"
+            ));
         }
         entries.sort();
 
@@ -1017,68 +626,128 @@ impl CockpitStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::antigravity_bridge::BridgeHookRequest;
+
+    fn file_contains_subslice(path: &Path, needle: &[u8]) -> bool {
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        bytes.windows(needle.len()).any(|w| w == needle)
+    }
 
     #[test]
-    fn write_hud_state_if_changed_writes_deduplicates_and_updates() {
-        let dir = std::env::temp_dir().join(format!("agy_hud_state_test_{}", std::process::id()));
+    fn ls_pairing_lives_strictly_in_ram_and_never_touches_sqlite() {
+        let dir = env::temp_dir().join(format!(
+            "agy_ram_only_nonce_test_{}_{}",
+            std::process::id(),
+            crate::agy_cockpit::now_ms()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("cockpit.db");
 
-        let store = CockpitStore::init(dir.join("cockpit.db"), 4320).unwrap();
-        let state_path = store.hud_state_path();
-        assert_eq!(state_path, dir.join("hud_state.json"));
-
-        assert!(store.write_hud_state_if_changed().unwrap());
-        assert!(state_path.is_file());
-        let raw1 = fs::read_to_string(&state_path).unwrap();
-        let snap1: HudSlimSnapshot = serde_json::from_str(&raw1).unwrap();
-        assert!(snap1.focus.focus_text.is_empty());
-
-        // Identical snapshot is skipped cleanly.
-        assert!(!store.write_hud_state_if_changed().unwrap());
-
-        // Mutating focus triggers a fresh atomic rewrite.
-        let _ = store
-            .mutate_cockpit_focus(crate::agy_cockpit::CockpitFocusOpRequest {
-                op: "set_focus".into(),
-                text: "Ship file-synced HUD".into(),
+        let secret_nonce = "ram-only-super-secret-csrf-nonce-998877";
+        let store = CockpitStore::init(db_file.clone(), 4320).unwrap();
+        store
+            .handle_bridge_hook(BridgeHookRequest {
+                event: "SessionStart".into(),
+                conversation_id: "conv-ram-1".into(),
+                ls_address: "localhost:61234".into(),
+                csrf_token: secret_nonce.into(),
+                agy_project_id: "proj-ram-1".into(),
                 ..Default::default()
             })
             .unwrap();
-        assert!(store.write_hud_state_if_changed().unwrap());
-        let raw2 = fs::read_to_string(&state_path).unwrap();
-        let snap2: HudSlimSnapshot = serde_json::from_str(&raw2).unwrap();
-        assert_eq!(snap2.focus.focus_text, "Ship file-synced HUD");
+
+        assert_eq!(
+            store.load_latest_ls_credentials(),
+            Some(("localhost:61234".to_string(), secret_nonce.to_string()))
+        );
+
+        let dbg = format!("{:?}", store.ls_pairing.lock().unwrap());
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(secret_nonce));
+
+        let conn = store.open_local_read_conn().unwrap();
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%ls_pairing%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 0, "no ls_pairing table may exist in cockpit.db");
+        drop(conn);
+
+        assert!(!file_contains_subslice(&db_file, secret_nonce.as_bytes()));
+        assert!(!file_contains_subslice(
+            &dir.join("cockpit.db-wal"),
+            secret_nonce.as_bytes()
+        ));
+
+        // Fresh process / store instance starts empty with zero persisted LS session credentials.
+        let rebooted = CockpitStore::init(db_file, 4320).unwrap();
+        assert_eq!(rebooted.load_latest_ls_credentials(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn hud_slim_snapshot_serializes_exact_unread_contract_fields() {
-        let dir = std::env::temp_dir().join(format!("agy_hud_unread_dto_{}", std::process::id()));
+    fn init_scrubs_legacy_ls_pairing_and_ls_pairings_tables_from_existing_db() {
+        let dir = env::temp_dir().join(format!(
+            "agy_scrub_legacy_ls_test_{}_{}",
+            std::process::id(),
+            crate::agy_cockpit::now_ms()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("cockpit.db");
+        let leaked_token = "legacy-persisted-csrf-token-to-scrub-445566";
 
-        let store = CockpitStore::init(dir.join("cockpit.db"), 4320).unwrap();
-        if let Ok(mut g) = store.unread_state.lock() {
-            g.unread_chats.push(UnreadChatRow {
-                conversation_id: "5cca881b-test".to_string(),
-                project_id: "proj-1".to_string(),
-                label: "Find Neogestion Doc".to_string(),
-                is_unread: true,
-                marked_as_unread: true,
-                last_user_view_time_ms: Some(1_798_559_081_698),
-                last_modified_time_ms: Some(1_798_556_750_216),
-                ..Default::default()
-            });
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE ls_pairing (
+                    id INTEGER PRIMARY KEY,
+                    ls_address TEXT NOT NULL,
+                    csrf_token TEXT NOT NULL
+                 );
+                 INSERT INTO ls_pairing (id, ls_address, csrf_token) VALUES (1, '127.0.0.1:50001', '{leaked_token}');
+                 CREATE TABLE ls_pairings (
+                    slot_key TEXT PRIMARY KEY,
+                    ls_address TEXT NOT NULL,
+                    csrf_token TEXT NOT NULL,
+                    agy_project_id TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO ls_pairings VALUES ('__default__', '127.0.0.1:50001', '{leaked_token}', 'p1', 123);"
+            ))
+            .unwrap();
         }
-        let snap = store.build_hud_slim_snapshot().unwrap();
-        assert_eq!(snap.unread_count, 1);
-        let val = serde_json::to_value(&snap).unwrap();
-        let row = &val["unread_chats"][0];
-        assert_eq!(row["is_unread"], true);
-        assert_eq!(row["marked_as_unread"], true);
-        assert_eq!(row["last_user_view_time_ms"], 1_798_559_081_698i64);
+        assert!(file_contains_subslice(&db_file, leaked_token.as_bytes()));
+
+        let store = CockpitStore::init(db_file.clone(), 4320).unwrap();
+        assert_eq!(store.load_latest_ls_credentials(), None);
+
+        let conn = store.open_local_read_conn().unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ls_pairing', 'ls_pairings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        drop(conn);
+
+        assert!(
+            !file_contains_subslice(&db_file, leaked_token.as_bytes()),
+            "VACUUM scrub must purge legacy token bytes from cockpit.db"
+        );
+        assert!(!file_contains_subslice(
+            &dir.join("cockpit.db-wal"),
+            leaked_token.as_bytes()
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

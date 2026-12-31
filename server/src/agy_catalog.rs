@@ -2,12 +2,20 @@
 //! - @file:      server/src/agy_catalog.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Cross-project Antigravity catalog assembler and read-only `conversation_summaries.db` `< 15 ms` FTS5 search engine.
+//!    - Cross-project Antigravity catalog assembler, `< 2 ms` zero-RPC fast Todos snapshot builder, and read-only `conversation_summaries.db` `< 15 ms` FTS5 conversation search engine.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `CatalogProjectCard`, `RadarThreadCard`, `SearchChatHit`, `CockpitSearchResponse`, `CockpitFullSnapshot`, `resolve_ls_creds`, `build_cockpit_snapshot`, `build_fast_todos_snapshot`, and `search_cockpit_catalog`.
+//!    - Excludes: Thread/project mutations (`agy_hygiene.rs`) and `.pbtxt` parsing (`agy_annotations.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Open `conversation_summaries.db` strictly read-only (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`).
+//!    - Resolve `ConversationService` session credentials strictly from `CockpitStore`'s RAM-only `LsPairing` (or process env fallback) and never return `csrf_token` in `CockpitFullSnapshot`.
+//! 4. DATA & MUTABILITY:
+//!    - Read-only aggregation over `cockpit.db`, `TODOS.md`, `conversation_summaries.db`, `~/.gemini/config/projects/*.json`, and loopback `ListConversations` (with idempotent `sys-close-triage` HUD sync).
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and `cargo test -p agy-cockpit-server`.
 
 use std::collections::HashMap;
+#[cfg(not(test))]
 use std::env;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -195,18 +203,25 @@ fn load_summaries_agg() -> (HashMap<String, SummaryAgg>, usize) {
 
 impl CockpitStore {
     pub(crate) fn resolve_ls_creds(&self) -> Option<(String, String)> {
-        if let Ok(Some((addr, tok))) = self.load_latest_ls_credentials()
+        if let Some((addr, tok)) = self.load_latest_ls_credentials()
             && !addr.is_empty()
             && !tok.is_empty()
         {
             return Some((addr, tok));
         }
-        let addr = env::var("ANTIGRAVITY_LS_ADDRESS").ok()?;
-        let tok = env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
-        if addr.trim().is_empty() || tok.trim().is_empty() {
+        #[cfg(test)]
+        {
             None
-        } else {
-            Some((addr, tok))
+        }
+        #[cfg(not(test))]
+        {
+            let addr = env::var("ANTIGRAVITY_LS_ADDRESS").ok()?;
+            let tok = env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default();
+            if addr.trim().is_empty() || tok.trim().is_empty() {
+                None
+            } else {
+                Some((addr, tok))
+            }
         }
     }
 
@@ -301,7 +316,7 @@ impl CockpitStore {
                 (
                     false,
                     false,
-                    Some("ConversationService not paired yet — send 1 message in any Antigravity chat to auto-pair.".to_string()),
+                    Some("Local ConversationService hook not connected yet — send 1 message in any Antigravity chat to connect.".to_string()),
                     Vec::new(),
                 )
             };

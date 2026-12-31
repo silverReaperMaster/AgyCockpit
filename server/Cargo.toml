@@ -1,6 +1,6 @@
 [package]
 name = "agy-cockpit-server"
-description = "Antigravity Cockpit — 3-Zone MCP Apps (Projects Switchboard, Todos, Attention Radar), ask_architect Broker & Desktop HUD Daemon"
+description = "AgyCockpit — 3-Zone MCP Apps (Projects Switchboard, Todos, Attention Radar), ask_architect Broker & Desktop HUD Daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

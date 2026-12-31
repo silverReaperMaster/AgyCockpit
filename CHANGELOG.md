@@ -2,6 +2,18 @@
 
 All notable changes to **AgyCockpit** are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Added
+- **Native macOS Support (`NSPanel` + CoreGraphics HUD & POSIX Hook):** Added native macOS zero-focus-steal HUD backend (`hud/src/platform/macos/`), POSIX lifecycle hook (`plugin/hooks/agy_cockpit_hook.sh`), cross-platform `--install` POSIX `hooks.json` wiring, and automated `macos-latest` CI verification + `AgyCockpit-<tag>-macos-arm64.tar.gz` GitHub Release packaging.
+- **Live Unread Tracking & First-Class `❓[WAIT]` Status:** Added read-only `.pbtxt` annotation watching to surface live unread pills/badges (floating unread chats to the top and guarding auto-archive), first-class `❓[WAIT]` lifecycle status with automatic restore on user reply, and folded running workflow/subagent children into parent rows.
+- **Plugin Marketplace Readiness (`v1` Schema & Docs):** Aligned `plugin/plugin.json` with `https://antigravity.google/schemas/v1/plugin.json` (`$schema`, `author`, `homepage`, `repository`, `license`, `keywords`), added user-facing `plugin/README.md`, and namespaced the MCP server key to `agy-cockpit` to avoid global collisions.
+- **Explicit Antigravity ToS Item 6 Boundaries:** Documented all six hard security/ToS red lines and the exact 4-path read-only Antigravity metadata allowlist in `README.md`.
+
+### Changed & Hardened
+- **RAM-Only LS Pairing & IPv4-First Loopback:** Held `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` strictly in process RAM (`Debug`-redacted, non-serializable), scrubbed any legacy `ls_pairing` SQLite tables on boot, and dialed IPv4 `127.0.0.1` first for `localhost` listeners.
+- **HUD & Server Stability:** Bound `:4320` before warm-up, cleared stale close-triage cards on boot, disabled `EventSource` credentials in cross-origin MCP App iframe mode, triggered `/compact` bloat cues on latest-turn context (`>= 180K`), ignored status/pin/color-only updates in `RENAMED` cues, and hardened mock-LS socket tests for BSD/macOS.
+
 ## [0.1.0] - 2026-12-26 (Initial Public Release)
 
 ### Added

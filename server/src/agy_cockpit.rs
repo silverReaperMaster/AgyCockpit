@@ -2,26 +2,37 @@
 //! - @file:      server/src/agy_cockpit.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Machine-local Antigravity Cockpit store (`~/.agy-cockpit/cockpit.db`), North-Star Focus Anchor,
+//!    - Machine-local Cockpit schema (`cockpit_prefs`, `cockpit_projects`, `cockpit_asks`), settings/project overrides, North-Star Focus Anchor (`12 h` TTL), Main Priority Project, Recharge Break Timer, and `agy-hud` child watchdog.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `AgyCockpitHub`, `CockpitProjectOverride`, `CockpitSeedRequest`, `CockpitFocusState`, `CockpitFocusOpRequest`, `seed_cockpit_config`, `get_cockpit_focus_state`, `mutate_cockpit_focus`, and HUD process spawning.
+//!    - Excludes: `ask_architect` Option A/B broker & `oneshot` resolution (`agy_asks.rs`, re-exported here for callers).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Reject `..` path traversal and non-Markdown extensions in `todos_path`.
+//!    - Never persist `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, or Google OAuth tokens into `cockpit.db`.
+//!    - Delegate OS-specific HUD mutex probes and `CREATE_NO_WINDOW` flags strictly to `crate::platform`.
+//! 4. DATA & MUTABILITY:
+//!    - Persists non-sensitive UI preferences and project overrides in `cockpit.db`; holds `hud_child` and `ask_architect` `oneshot` waiters inside `Arc<Mutex<CockpitHubInner>>`.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and Focus Anchor `12 h` TTL expiry unit tests.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use crate::platform::{configure_no_window_command, is_hud_mutex_alive};
 use crate::store::CockpitStore;
 
-static ASK_SEQ: AtomicU64 = AtomicU64::new(1);
+pub use crate::agy_asks::{
+    AskArchitectCard, AskArchitectOutcome, AskArchitectRequest, AskResolutionSignal,
+    AskResolveRequest, AskTriageItem, ask_architect_async,
+};
 
 pub const FOCUS_ANCHOR_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 
@@ -32,23 +43,16 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone)]
-pub struct AskResolutionSignal {
-    pub status: String,
-    pub choice: String,
-    pub note: String,
-}
-
 #[derive(Default)]
-struct CockpitHubInner {
-    waiters: HashMap<String, oneshot::Sender<AskResolutionSignal>>,
-    hud_child: Option<Child>,
+pub(crate) struct CockpitHubInner {
+    pub waiters: HashMap<String, oneshot::Sender<AskResolutionSignal>>,
+    pub hud_child: Option<Child>,
 }
 
 /// Cloned in-memory holder embedded in `CockpitStore` for live `oneshot` `ask_architect` channels and optional `agy-hud` child lifecycle.
 #[derive(Clone, Default)]
 pub struct AgyCockpitHub {
-    inner: Arc<Mutex<CockpitHubInner>>,
+    pub(crate) inner: Arc<Mutex<CockpitHubInner>>,
 }
 
 impl AgyCockpitHub {
@@ -57,7 +61,7 @@ impl AgyCockpitHub {
     }
 }
 
-/// Per-project local override stored in `local.db::cockpit_projects`.
+/// Per-project local override stored in `cockpit.db::cockpit_projects`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CockpitProjectOverride {
     pub agy_project_id: String,
@@ -135,16 +139,6 @@ fn default_todo_cap_val() -> usize {
     crate::agy_todos::TODO_ACTIVE_CAP
 }
 
-fn normalize_ask_details(raw: &str) -> String {
-    raw.replace("\\r\\n", "\n")
-        .replace("\\n", "\n")
-        .replace("\r\n", "\n")
-        .trim()
-        .chars()
-        .take(900)
-        .collect()
-}
-
 /// Mutation payload for Focus Anchor, Main Priority Project, Recharge Timer (`[+15m Finish Key]`), and `[Monitor-2 HUD: ON/OFF]`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CockpitFocusOpRequest {
@@ -158,92 +152,6 @@ pub struct CockpitFocusOpRequest {
     pub minutes: Option<u64>,
     #[serde(default)]
     pub hud_enabled: Option<bool>,
-}
-
-/// Incoming MCP / REST request from an agent calling `ask_architect`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AskArchitectRequest {
-    pub project: String,
-    pub question: String,
-    pub option_a: String,
-    pub option_b: String,
-    #[serde(default)]
-    pub recommendation: String,
-    #[serde(default)]
-    pub context_line: String,
-    #[serde(default)]
-    pub details: String,
-    #[serde(default)]
-    pub conversation_id: String,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-}
-
-/// Structured sidebar close-triage candidate embedded in `sys-close-triage` cards so the Win32 HUD can paint native RGB project dots and per-row checkboxes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AskTriageItem {
-    pub id: String,
-    #[serde(default)]
-    pub project_name: String,
-    #[serde(default)]
-    pub spine_hex: String,
-    #[serde(default)]
-    pub status_code: String,
-    #[serde(default)]
-    pub topic: String,
-    #[serde(default)]
-    pub age_label: String,
-}
-
-/// Persisted / live `ask_architect` card rendered in Tab 1 (Radar & Asks) and expanded on Monitor-2 HUD.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AskArchitectCard {
-    pub ask_id: String,
-    /// `"live_ask" | "parked_ask" | "system_hygiene"`
-    #[serde(default)]
-    pub card_kind: String,
-    pub project: String,
-    pub proj_icon: String,
-    pub spine_hex: String,
-    pub conversation_id: String,
-    pub question: String,
-    pub option_a: String,
-    pub option_b: String,
-    pub recommendation: String,
-    pub context_line: String,
-    #[serde(default)]
-    pub details: String,
-    #[serde(default)]
-    pub triage_items: Vec<AskTriageItem>,
-    /// `"pending" | "parked" | "answered" | "dismissed"`
-    pub status: String,
-    pub choice: String,
-    pub note: String,
-    pub live_waiting: bool,
-    pub created_at_ms: u64,
-    pub resolved_at_ms: u64,
-}
-
-/// Resolution request posted when the architect clicks `[Option A]`, `[Option B]`, `[Park]`, or `[Dismiss]`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AskResolveRequest {
-    pub ask_id: String,
-    /// `"a" | "b" | "park" | "dismiss"`
-    pub choice: String,
-    #[serde(default)]
-    pub note: String,
-}
-
-/// Structured tool result returned to the agent that called `ask_architect`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AskArchitectOutcome {
-    pub ask_id: String,
-    /// `"answered" | "parked" | "dismissed"`
-    pub status: String,
-    /// `"a" | "b" | ""`
-    pub choice: String,
-    pub option_chosen: String,
-    pub note: String,
 }
 
 impl CockpitStore {
@@ -280,12 +188,13 @@ impl CockpitStore {
                 created_at_ms INTEGER NOT NULL,
                 resolved_at_ms INTEGER NOT NULL DEFAULT 0
             );
-            UPDATE cockpit_asks SET status = 'dismissed' WHERE ask_id != 'sys-close-triage' AND status IN ('pending', 'parked');
-            UPDATE cockpit_asks SET status = 'parked' WHERE ask_id = 'sys-close-triage' AND status = 'pending';",
+            UPDATE cockpit_asks SET status = 'dismissed' WHERE status IN ('pending', 'parked');",
         )
-        .map_err(|e| format!("Failed initializing cockpit local.db tables: {e}"))?;
-        // Idempotent additive migrations for existing ~/.agy-cockpit/cockpit.db files.
-        let _ = conn.execute("ALTER TABLE cockpit_asks ADD COLUMN details TEXT NOT NULL DEFAULT ''", []);
+        .map_err(|e| format!("Failed initializing cockpit.db tables: {e}"))?;
+        let _ = conn.execute(
+            "ALTER TABLE cockpit_asks ADD COLUMN details TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE cockpit_asks ADD COLUMN triage_items_json TEXT NOT NULL DEFAULT '[]'",
             [],
@@ -309,7 +218,11 @@ impl CockpitStore {
         Ok(map)
     }
 
-    pub(crate) fn set_cockpit_pref(conn: &rusqlite::Connection, key: &str, val: &str) -> Result<(), String> {
+    pub(crate) fn set_cockpit_pref(
+        conn: &rusqlite::Connection,
+        key: &str,
+        val: &str,
+    ) -> Result<(), String> {
         conn.execute(
             "INSERT INTO cockpit_prefs (key, val) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET val = excluded.val",
@@ -372,7 +285,7 @@ impl CockpitStore {
         Ok(trimmed.to_string())
     }
 
-    /// Seeds or updates machine-local Cockpit paths, settings, HUD coordinates, and project color/lifecycle overrides in `cockpit.db`.
+    /// Seeds or updates machine-local Cockpit paths, settings, HUD coordinates, and project overrides in `cockpit.db`.
     pub fn seed_cockpit_config(&self, req: CockpitSeedRequest) -> Result<CockpitFocusState, String> {
         let conn = self.open_local_conn()?;
         if let Some(tp) = &req.todos_path {
@@ -390,6 +303,12 @@ impl CockpitStore {
         }
         if let Some(ct) = req.close_triage_enabled {
             Self::set_cockpit_pref(&conn, "close_triage_enabled", if ct { "1" } else { "0" })?;
+            if !ct {
+                let _ = conn.execute(
+                    "UPDATE cockpit_asks SET status = 'dismissed', resolved_at_ms = ?2 WHERE ask_id = ?1 AND status IN ('pending', 'parked')",
+                    params![crate::agy_hygiene_triage::SYS_CLOSE_TRIAGE_ASK_ID, now_ms() as i64],
+                );
+            }
         }
         if let Some(x) = req.hud_x {
             Self::set_cockpit_pref(&conn, "hud_x", &x.to_string())?;
@@ -436,6 +355,14 @@ impl CockpitStore {
             .map_err(|e| e.to_string())?;
         }
         drop(conn);
+        if req.close_triage_enabled == Some(false) {
+            let _ = self.write_hud_state_if_changed();
+            self.emit(
+                "ask_resolved",
+                "System",
+                crate::agy_hygiene_triage::SYS_CLOSE_TRIAGE_ASK_ID,
+            );
+        }
         self.emit("cockpit_updated", "", "config");
         self.get_cockpit_focus_state()
     }
@@ -456,11 +383,12 @@ impl CockpitStore {
         let (focus_text, focus_project, focus_started_ms, focus_elapsed_mins) = if focus_expired {
             (String::new(), String::new(), 0, 0)
         } else {
-            let elapsed = if !raw_focus_text.is_empty() && raw_started_ms > 0 && now >= raw_started_ms {
-                (now - raw_started_ms) / 60_000
-            } else {
-                0
-            };
+            let elapsed =
+                if !raw_focus_text.is_empty() && raw_started_ms > 0 && now >= raw_started_ms {
+                    (now - raw_started_ms) / 60_000
+                } else {
+                    0
+                };
             (raw_focus_text, raw_focus_project, raw_started_ms, elapsed)
         };
 
@@ -486,7 +414,10 @@ impl CockpitStore {
             .unwrap_or_else(|| "Recharge Break • Ready to review agent progress?".to_string());
 
         let hud_enabled = prefs.get("hud_enabled").map(|s| s == "1").unwrap_or(false);
-        let hud_minimized = prefs.get("hud_minimized").map(|s| s == "1").unwrap_or(false);
+        let hud_minimized = prefs
+            .get("hud_minimized")
+            .map(|s| s == "1")
+            .unwrap_or(false);
         let hud_pos_configured = prefs
             .get("hud_pos_configured")
             .map(|s| s == "1")
@@ -576,8 +507,11 @@ impl CockpitStore {
         })
     }
 
-    /// Updates North-Star Focus Anchor, Recharge Break Timer, or Desktop HUD toggle.
-    pub fn mutate_cockpit_focus(&self, req: CockpitFocusOpRequest) -> Result<CockpitFocusState, String> {
+    /// Updates North-Star Focus Anchor, Main Priority Project, Recharge Break Timer, or Desktop HUD toggle.
+    pub fn mutate_cockpit_focus(
+        &self,
+        req: CockpitFocusOpRequest,
+    ) -> Result<CockpitFocusState, String> {
         let conn = self.open_local_conn()?;
         let now = now_ms();
         match req.op.trim() {
@@ -682,11 +616,11 @@ impl CockpitStore {
         self.sync_hud_process(true);
     }
 
-    /// Periodic 30-second watchdog: relaunches staged `~/.agy-cockpit/bin/agy-hud.exe` if `hud_enabled == true` and the singleton mutex is absent.
+    /// Periodic 30-second watchdog: relaunches staged `~/.agy-cockpit/bin/agy-hud` if `hud_enabled == true` and not running.
     pub fn hud_watchdog_tick(&self) {
         if let Ok(focus) = self.get_cockpit_focus_state()
             && focus.hud_enabled
-            && !is_hud_mutex_alive()
+            && !focus.hud_process_running
         {
             self.sync_hud_process(true);
         }
@@ -716,12 +650,7 @@ impl CockpitStore {
             cmd.env("AGY_COCKPIT_PORT", self.port.to_string())
                 .env("AGY_COCKPIT_DB", self.data_dir().join("cockpit.db"))
                 .env("AGY_COCKPIT_HUD_STATE", self.hud_state_path());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
+            configure_no_window_command(&mut cmd);
             if let Ok(child) = cmd.spawn() {
                 guard.hud_child = Some(child);
             }
@@ -737,7 +666,17 @@ impl CockpitStore {
             if let Some(first) = ch.next()
                 && matches!(
                     first,
-                    '🔵' | '🟠' | '🔴' | '🟢' | '🟣' | '🟡' | '🟤' | '⚪' | '⚫' | '🩵' | '🩷' | '🩶'
+                    '🔵' | '🟠'
+                        | '🔴'
+                        | '🟢'
+                        | '🟣'
+                        | '🟡'
+                        | '🟤'
+                        | '⚪'
+                        | '⚫'
+                        | '🩵'
+                        | '🩷'
+                        | '🩶'
                 )
             {
                 return ch.as_str().trim().to_string();
@@ -747,7 +686,6 @@ impl CockpitStore {
         let needle_clean = strip_emoji(clean);
         let needle_low = needle_clean.to_ascii_lowercase();
 
-        // 1. Check local cockpit_projects overrides first (exact ID or display_name match).
         let overrides = self.load_cockpit_project_overrides().unwrap_or_default();
         for ov in overrides.values() {
             let ov_name = strip_emoji(&ov.display_name);
@@ -769,13 +707,11 @@ impl CockpitStore {
             }
         }
 
-        // 2. Check built-in generic default spine (e.g. `outside-of-project` -> Scratch).
         let (def_lbl, _, _) = crate::antigravity_bridge::resolve_default_project_spine(clean);
         if !def_lbl.is_empty() {
             return (clean.to_string(), def_lbl.to_string());
         }
 
-        // 3. Check ~/.gemini/config/projects/*.json discovered projects.
         for (pid, name, _ws, _sidecar) in crate::agy_radar_parse::discover_disk_projects() {
             let dname = strip_emoji(&name);
             if pid.eq_ignore_ascii_case(clean)
@@ -788,337 +724,10 @@ impl CockpitStore {
             }
         }
 
-        // 4. Fallback: store name directly so HUD name-matching still works.
         if clean.len() == 36 && clean.chars().filter(|&c| c == '-').count() == 4 {
             (clean.to_string(), clean.to_string())
         } else {
             (String::new(), needle_clean)
-        }
-    }
-
-    fn decorate_ask_project(&self, raw_proj: &str) -> (String, String, String) {
-        let needle = raw_proj.trim().to_ascii_lowercase();
-        if needle == "system" || needle == "sidebar hygiene" {
-            return (
-                "Sidebar Hygiene".to_string(),
-                "🧹".to_string(),
-                "#14b8a6".to_string(),
-            );
-        }
-        let overrides = self.load_cockpit_project_overrides().unwrap_or_default();
-        for ov in overrides.values() {
-            if ov.agy_project_id.eq_ignore_ascii_case(&needle)
-                || (!ov.display_name.is_empty()
-                    && ov.display_name.to_ascii_lowercase().contains(&needle))
-            {
-                let label = if ov.display_name.is_empty() {
-                    raw_proj.trim().to_string()
-                } else {
-                    ov.display_name.clone()
-                };
-                let icon = if ov.color_icon.is_empty() {
-                    "▫️".to_string()
-                } else {
-                    ov.color_icon.clone()
-                };
-                let hex = if ov.spine_hex.is_empty() {
-                    "#38bdf8".to_string()
-                } else {
-                    ov.spine_hex.clone()
-                };
-                return (label, icon, hex);
-            }
-        }
-        (
-            if raw_proj.trim().is_empty() {
-                "General".to_string()
-            } else {
-                raw_proj.trim().to_string()
-            },
-            "🔵".to_string(),
-            "#38bdf8".to_string(),
-        )
-    }
-
-    pub fn list_cockpit_asks(&self, include_resolved: bool) -> Result<Vec<AskArchitectCard>, String> {
-        let conn = self.open_local_read_conn()?;
-        let sql = if include_resolved {
-            "SELECT ask_id, project, conversation_id, question, option_a, option_b, recommendation, context_line, details, triage_items_json, status, choice, note, created_at_ms, resolved_at_ms
-             FROM cockpit_asks ORDER BY created_at_ms DESC LIMIT 30"
-        } else {
-            "SELECT ask_id, project, conversation_id, question, option_a, option_b, recommendation, context_line, details, triage_items_json, status, choice, note, created_at_ms, resolved_at_ms
-             FROM cockpit_asks WHERE status IN ('pending', 'parked') ORDER BY created_at_ms DESC"
-        };
-        let live_ids: std::collections::HashSet<String> = self
-            .cockpit
-            .inner
-            .lock()
-            .map(|g| g.waiters.keys().cloned().collect())
-            .unwrap_or_default();
-
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, i64>(13)?.max(0) as u64, r.get::<_, i64>(14)?.max(0) as u64,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let (
-                ask_id, raw_proj, conversation_id, question, option_a, option_b, recommendation,
-                context_line, details, triage_items_json, status, choice, note, created_at_ms,
-                resolved_at_ms,
-            ) = row.map_err(|e| e.to_string())?;
-            let is_hygiene = ask_id == crate::agy_hygiene::SYS_CLOSE_TRIAGE_ASK_ID;
-            let (project, proj_icon, spine_hex) = if is_hygiene {
-                ("Sidebar Hygiene".to_string(), "🧹".to_string(), "#14b8a6".to_string())
-            } else {
-                self.decorate_ask_project(&raw_proj)
-            };
-            let live_waiting = !is_hygiene && live_ids.contains(&ask_id);
-            let card_kind = if is_hygiene {
-                "system_hygiene".to_string()
-            } else if live_waiting {
-                "live_ask".to_string()
-            } else {
-                "parked_ask".to_string()
-            };
-            let details = normalize_ask_details(&details);
-            let triage_items: Vec<AskTriageItem> =
-                serde_json::from_str(&triage_items_json).unwrap_or_default();
-            out.push(AskArchitectCard {
-                ask_id, card_kind, project, proj_icon, spine_hex, conversation_id, question,
-                option_a, option_b, recommendation, context_line, details, triage_items,
-                status, choice, note, live_waiting, created_at_ms, resolved_at_ms,
-            });
-        }
-        if !include_resolved {
-            // Fire-First L1 priority: live waiting agent forks always preempt parked asks and system hygiene.
-            out.sort_by(|a, b| {
-                let rank = |k: &str| match k {
-                    "live_ask" => 0,
-                    "parked_ask" => 1,
-                    "system_hygiene" => 2,
-                    _ => 3,
-                };
-                rank(&a.card_kind)
-                    .cmp(&rank(&b.card_kind))
-                    .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-            });
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn open_ask_architect(
-        &self,
-        req: &AskArchitectRequest,
-    ) -> Result<(AskArchitectCard, oneshot::Receiver<AskResolutionSignal>), String> {
-        let q = req.question.trim();
-        let a = req.option_a.trim();
-        let b = req.option_b.trim();
-        if q.is_empty() || a.is_empty() || b.is_empty() {
-            return Err("question, option_a, and option_b are all required".to_string());
-        }
-        let details = normalize_ask_details(&req.details);
-        let ts = now_ms();
-        let seq = ASK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ask_id = format!("ask-{ts:x}-{seq}");
-        let conn = self.open_local_conn()?;
-        conn.execute(
-            "INSERT INTO cockpit_asks
-             (ask_id, project, conversation_id, question, option_a, option_b, recommendation, context_line, details, triage_items_json, status, choice, note, created_at_ms, resolved_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]', 'pending', '', '', ?10, 0)",
-            params![
-                ask_id,
-                req.project.trim(),
-                req.conversation_id.trim(),
-                q,
-                a,
-                b,
-                req.recommendation.trim(),
-                req.context_line.trim(),
-                details,
-                ts as i64
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        drop(conn);
-
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.cockpit.inner.lock() {
-            guard.waiters.insert(ask_id.clone(), tx);
-        }
-
-        let (project, proj_icon, spine_hex) = self.decorate_ask_project(&req.project);
-        let card = AskArchitectCard {
-            ask_id: ask_id.clone(),
-            card_kind: "live_ask".to_string(),
-            project,
-            proj_icon,
-            spine_hex,
-            conversation_id: req.conversation_id.trim().to_string(),
-            question: q.to_string(),
-            option_a: a.to_string(),
-            option_b: b.to_string(),
-            recommendation: req.recommendation.trim().to_string(),
-            context_line: req.context_line.trim().to_string(),
-            details,
-            triage_items: Vec::new(),
-            status: "pending".to_string(),
-            choice: String::new(),
-            note: String::new(),
-            live_waiting: true,
-            created_at_ms: ts,
-            resolved_at_ms: 0,
-        };
-        self.emit_with_payload(
-            "ask_opened",
-            &req.project,
-            &ask_id,
-            Some(serde_json::to_value(&card).unwrap_or_else(|_| json!({}))),
-        );
-        Ok((card, rx))
-    }
-
-    pub(crate) fn park_ask_on_timeout(&self, card: &AskArchitectCard) -> Result<AskArchitectOutcome, String> {
-        if let Ok(mut guard) = self.cockpit.inner.lock() {
-            guard.waiters.remove(&card.ask_id);
-        }
-        let conn = self.open_local_conn()?;
-        conn.execute(
-            "UPDATE cockpit_asks SET status = 'parked' WHERE ask_id = ?1 AND status = 'pending'",
-            params![card.ask_id],
-        )
-        .map_err(|e| e.to_string())?;
-        drop(conn);
-        self.emit("cockpit_updated", &card.project, &card.ask_id);
-        Ok(AskArchitectOutcome {
-            ask_id: card.ask_id.clone(),
-            status: "parked".to_string(),
-            choice: String::new(),
-            option_chosen: String::new(),
-            note: "Architect did not respond within timeout (deep in focus or away); question is parked in Cockpit Radar & Asks.".to_string(),
-        })
-    }
-
-    /// Resolves a live (`oneshot`) or parked `ask_architect` card from Tab 1 or Monitor-2 HUD.
-    pub fn resolve_cockpit_ask(&self, req: AskResolveRequest) -> Result<AskArchitectCard, String> {
-        let ask_id = req.ask_id.trim();
-        let norm_choice = req.choice.trim().to_ascii_lowercase();
-        if ask_id == crate::agy_hygiene::SYS_CLOSE_TRIAGE_ASK_ID {
-            let op = if norm_choice == "a" { "close_all" } else { "snooze" };
-            let _ = self.execute_close_triage(crate::agy_hygiene::CloseTriageActionRequest {
-                op: op.to_string(),
-                conversation_ids: Vec::new(),
-                snooze_hours: Some(4),
-            })?;
-            return Ok(self
-                .list_cockpit_asks(true)?
-                .into_iter()
-                .find(|c| c.ask_id == ask_id)
-                .unwrap_or_else(|| AskArchitectCard {
-                    ask_id: ask_id.to_string(),
-                    card_kind: "system_hygiene".to_string(),
-                    project: "Sidebar Hygiene".to_string(),
-                    spine_hex: "#14b8a6".to_string(),
-                    status: if norm_choice == "a" { "answered" } else { "dismissed" }.to_string(),
-                    choice: norm_choice,
-                    ..AskArchitectCard::default()
-                }));
-        }
-        let new_status = match norm_choice.as_str() {
-            "a" | "b" => "answered",
-            "park" => "parked",
-            "dismiss" => "dismissed",
-            other => return Err(format!("Unsupported ask choice '{other}' (expected a|b|park|dismiss)")),
-        };
-        let ts = now_ms();
-        let conn = self.open_local_conn()?;
-        let changed = conn
-            .execute(
-                "UPDATE cockpit_asks
-                 SET status = ?2, choice = ?3, note = ?4, resolved_at_ms = ?5
-                 WHERE ask_id = ?1",
-                params![
-                    ask_id,
-                    new_status,
-                    if matches!(norm_choice.as_str(), "a" | "b") { &norm_choice } else { "" },
-                    req.note.trim(),
-                    ts as i64
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err(format!("Unknown ask_id '{ask_id}'"));
-        }
-        drop(conn);
-
-        if let Ok(mut guard) = self.cockpit.inner.lock()
-            && let Some(tx) = guard.waiters.remove(ask_id)
-        {
-            let _ = tx.send(AskResolutionSignal {
-                status: new_status.to_string(),
-                choice: norm_choice.clone(),
-                note: req.note.trim().to_string(),
-            });
-        }
-
-        let updated = self
-            .list_cockpit_asks(true)?
-            .into_iter()
-            .find(|c| c.ask_id == ask_id)
-            .ok_or_else(|| format!("Resolved ask '{ask_id}' missing"))?;
-
-        self.emit_with_payload(
-            "ask_resolved",
-            &updated.project,
-            ask_id,
-            Some(serde_json::to_value(&updated).unwrap_or_else(|_| json!({}))),
-        );
-        Ok(updated)
-    }
-}
-
-/// Non-blocking async orchestration holding open `ask_architect` on a Tokio `oneshot` channel without occupying `spawn_blocking` threads.
-pub async fn ask_architect_async(
-    store: CockpitStore,
-    req: AskArchitectRequest,
-) -> Result<AskArchitectOutcome, String> {
-    let timeout_secs = req.timeout_secs.unwrap_or(90).clamp(2, 300);
-    let st_open = store.clone();
-    let req_clone = req.clone();
-    let (card, rx) = tokio::task::spawn_blocking(move || st_open.open_ask_architect(&req_clone))
-        .await
-        .map_err(|e| format!("ask_architect join error: {e}"))??;
-
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
-        Ok(Ok(sig)) => {
-            let option_chosen = match sig.choice.as_str() {
-                "a" => card.option_a.clone(),
-                "b" => card.option_b.clone(),
-                _ => String::new(),
-            };
-            Ok(AskArchitectOutcome {
-                ask_id: card.ask_id,
-                status: sig.status,
-                choice: sig.choice,
-                option_chosen,
-                note: sig.note,
-            })
-        }
-        _ => {
-            let st_park = store.clone();
-            tokio::task::spawn_blocking(move || st_park.park_ask_on_timeout(&card))
-                .await
-                .map_err(|e| format!("ask_architect park join error: {e}"))?
         }
     }
 }
@@ -1135,35 +744,6 @@ fn locate_hud_binary() -> Option<PathBuf> {
         return Some(sibling);
     }
     None
-}
-
-#[cfg(windows)]
-fn is_hud_mutex_alive() -> bool {
-    use std::ffi::c_void;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
-        fn CloseHandle(hObject: *mut c_void) -> i32;
-    }
-    let wide: Vec<u16> = "Local\\AgyCockpitMonitor2HudSingleton"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let h = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
-        if h.is_null() {
-            false
-        } else {
-            let _ = CloseHandle(h);
-            true
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn is_hud_mutex_alive() -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -1191,10 +771,10 @@ mod tests {
         assert_eq!(fresh.focus_text, "Ship HUD fix");
         assert_eq!(fresh.focus_project, "AgyCockpit");
 
-        // Backdate focus_started_ms by 5 days (> 12h TTL)
         let five_days_ago = now_ms().saturating_sub(5 * 24 * 60 * 60 * 1000);
         let conn = store.open_local_conn().unwrap();
-        CockpitStore::set_cockpit_pref(&conn, "focus_started_ms", &five_days_ago.to_string()).unwrap();
+        CockpitStore::set_cockpit_pref(&conn, "focus_started_ms", &five_days_ago.to_string())
+            .unwrap();
         drop(conn);
 
         let expired = store.get_cockpit_focus_state().unwrap();

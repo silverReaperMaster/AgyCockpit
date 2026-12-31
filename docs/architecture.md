@@ -22,7 +22,7 @@ Antigravity IDE
         └── open_cockpit (aux_pane) — Attention Radar & Settings
 
 agy-cockpit-server
-  ├── ~/.agy-cockpit/cockpit.db     — Local prefs, project overrides, asks, LS pairing
+  ├── ~/.agy-cockpit/cockpit.db     — Local prefs, project overrides, focus & ask cards
   ├── ~/.agy-cockpit/auth.token     — Per-install 256-bit loopback token (0600 on Unix)
   ├── ~/.agy-cockpit/hud_state.json — Atomic coalesced snapshot watched by agy-hud
   └── ~/.agy-cockpit/recent-renames.json — 10m TTL rename cues written by set_chat_status
@@ -40,7 +40,7 @@ agy-hud (Win32 Direct2D)
 - `Origin: null` is rejected on all API/MCP endpoints; only authenticated `GET /api/events?token=<auth.token>` accepts opaque sandboxed MCP App origins for SSE wakeups.
 - Standalone browser views (`/ui/radar`, `/ui/projects`, `/ui/todos`) use 30-second single-use launch tickets minted via `POST /api/cockpit/ui_ticket` (`X-Agy-Token` required) and exchanged for an `HttpOnly; SameSite=Strict; Path=/` cookie (`agy_ui_session`); browser `POST /mcp` requests with an `Origin` header require either `X-Agy-Token` or `agy_ui_session`.
 - `window.AGY_BOOTSTRAP` separates runtime config identifiers from `{{AGY_*}}` template tokens so server-side substitution never alters JavaScript syntax.
-- `ANTIGRAVITY_CSRF_TOKEN` never leaves `~/.agy-cockpit/cockpit.db` and process memory.
+- `AgyCockpit` never reads, stores, forwards, or proxies Google OAuth tokens, account entitlements, or model inference streams; it uses only the documented local loopback `ConversationService` address (`ANTIGRAVITY_LS_ADDRESS`) and ephemeral CSRF session nonce (`ANTIGRAVITY_CSRF_TOKEN`) from lifecycle hooks inside the local daemon (never exposed in HTTP, SSE, MCP responses, logs, or `hud_state.json`).
 - Outbound `ConversationService` RPC calls reject non-loopback targets and CRLF characters.
 - Auto-archiving (`auto_archive_done`) and 4-hour close-triage (`close_triage_enabled`) default to `false` on fresh installs and never offer untagged conversations as idle-chat archive candidates.
 - Active projects preserve a 1-chat floor on archival sweeps (spawning a clean Q&A anchor when closing the last chat explicitly).

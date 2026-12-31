@@ -2,61 +2,39 @@
 //! - @file:      hud/src/main.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Standalone Desktop Win32 `WS_EX_NOACTIVATE` topmost overlay binary entry point (`agy-hud.exe`) with `~/.agy-cockpit/bin/` shadow-binary hotswap and mutex handoff.
+//!    - Summary:   Portable Desktop HUD binary entry point (`agy-hud[.exe]`) parsing CLI flags (`--no-shadow`, `--hotswap-handoff`, `--port`, `--watch-bin`), staging `~/.agy-cockpit/bin/` shadow hotswap, and delegating to `crate::platform::run_hud_app`.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Allows:    std::{env, path}, crate::{active_chats_data, active_chats_drawer, ask_card_paint, bar_paint, burn_10m_drawer, canvas, hotswap, hud_actions, hygiene_card_paint, layout, platform, sse_client, state_types, todo_drawer}
+//!    - Prohibits: Raw OS FFI in `main.rs`, server/**, tokio, axum, webview runtimes, unsafe blocks
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Maintain WS_EX_NOACTIVATE and MA_NOACTIVATE so Monitor-1 apps and games never lose keyboard or mouse focus.
-//!    - Do:        Guard single-instance execution via CreateMutexW Local\AgyCockpitMonitor2HudSingleton and retry during `--hotswap-handoff`.
-//!    - Never:     Never pull axum, tokio, or server crate dependencies into hud/.
+//!    - Do:        Keep `main.rs` 100% OS-agnostic and route all windowing, rendering, single-instance locking, and directory watching through `crate::platform`.
+//!    - Never:     Never pull `axum`, `tokio`, `server`, or webview dependencies into `hud/`, and never use `.unwrap()` / `.expect()` outside `#[cfg(test)]`.
+//! 4. DATA & MUTABILITY:
+//!    - Owns:      Process CLI flag parsing and top-level crate module declarations.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Tests:     `cargo clippy -p agy-hud --all-targets -- -D warnings` & `cargo test -p agy-hud`
 
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod active_chats_data;
 mod active_chats_drawer;
+mod ask_card_paint;
 mod bar_paint;
-mod bar_window;
 mod burn_10m_drawer;
-mod d2d_renderer;
+mod canvas;
 mod hotswap;
+mod hud_actions;
+mod hygiene_card_paint;
 mod layout;
-mod spark_popup;
+mod platform;
 mod sse_client;
+mod state_types;
 mod todo_drawer;
-mod tooltip;
-mod win32_ffi;
 
 use std::env;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use crate::bar_window::create_hud_bar_window;
-use crate::spark_popup::init_spark_popup;
-use crate::sse_client::{
-    HudRuntimeState, init_server_port_from_env, refresh_snapshot_into, set_server_port,
-    spawn_sse_watcher,
-};
-use crate::win32_ffi::*;
-
-fn acquire_singleton_mutex(handoff: bool) -> Option<HANDLE> {
-    let mutex_name = to_wide("Local\\AgyCockpitMonitor2HudSingleton");
-    let attempts = if handoff { 35 } else { 1 };
-    for attempt in 0..attempts {
-        unsafe {
-            let h = CreateMutexW(null(), 1, mutex_name.as_ptr());
-            if h.is_null() {
-                return None;
-            }
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                return Some(h);
-            }
-            let _ = CloseHandle(h);
-        }
-        if attempt + 1 < attempts {
-            std::thread::sleep(Duration::from_millis(80));
-        }
-    }
-    None
-}
+use crate::sse_client::{init_server_port_from_env, set_server_port};
 
 fn main() {
     init_server_port_from_env();
@@ -89,64 +67,5 @@ fn main() {
         hotswap::BootstrapMode::RunHere(rt) => rt,
     };
 
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        let Some(mutex_handle) = acquire_singleton_mutex(handoff) else {
-            return;
-        };
-
-        let shared = Arc::new(Mutex::new(HudRuntimeState::default()));
-        let _ = refresh_snapshot_into(&shared);
-        if !handoff {
-            let need_reenable = shared
-                .lock()
-                .ok()
-                .map(|mut g| {
-                    if g.connected && !g.snapshot.focus.hud_enabled {
-                        g.snapshot.focus.hud_enabled = true;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if need_reenable {
-                let _ = crate::sse_client::http_request(
-                    "POST",
-                    "/api/cockpit/focus",
-                    Some(&serde_json::json!({ "op": "set_hud", "hud_enabled": true })),
-                );
-            }
-        }
-
-        let hinstance = GetModuleHandleW(null());
-        let hwnd = create_hud_bar_window(hinstance, shared.clone());
-        if hwnd.is_null() {
-            let _ = CloseHandle(mutex_handle);
-            return;
-        }
-        init_spark_popup(hinstance, hwnd, shared.clone());
-        tooltip::init_tooltip_window(hinstance);
-        spawn_sse_watcher(shared, hwnd as usize, handoff);
-
-        let pending_hotswap = Arc::new(Mutex::new(None));
-        if let Some(rt) = shadow_rt {
-            hotswap::spawn_rebuild_watcher(rt, hwnd as usize, pending_hotswap.clone());
-        }
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        // Release singleton mutex BEFORE spawning the hotswapped replacement so it acquires immediately.
-        let _ = CloseHandle(mutex_handle);
-        if let Ok(mut slot) = pending_hotswap.lock()
-            && let Some(staged) = slot.take()
-        {
-            let _ = hotswap::spawn_shadow_hud(&staged.staged_exe, Some(&staged.source_exe), true);
-        }
-    }
+    platform::run_hud_app(handoff, shadow_rt);
 }

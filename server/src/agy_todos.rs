@@ -2,10 +2,17 @@
 //! - @file:      server/src/agy_todos.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Machine-local AuDHD `< 20`-cap single-file `TODOS.md` Markdown parser, Top-3 Focus manager, MCP checklist formatter, and `< 2 ms` atomic file writer.
+//!    - Machine-local AuDHD `< 20`-cap `TODOS.md` Markdown parser, Top-3 Focus queue manager, `[Project]` color-spine tag resolver, MCP checklist formatter, and `< 2 ms` atomic file writer.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `ProjectSpineMeta`, `CockpitTodoItem`, `CockpitTodosSnapshot`, `TodosMutateRequest`, `ensure_starter_todos_file`, `load_todos_snapshot_with_cap`, `format_todos_markdown`, and `mutate_todos_with_cap`.
+//!    - Excludes: SSE broadcast and `CockpitStore` snapshot wrapping (`agy_hygiene.rs`, `agy_catalog.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Enforce configurable active queue cap (default `20`, clamped `5..=200`), `TOP_FOCUS_CAP = 3`, and `MAX_RECENT_DONE = 15`.
+//!    - Write `TODOS.md` atomically via PID-suffixed temp file + rename so concurrent readers/watchers never observe partial Markdown.
+//! 4. DATA & MUTABILITY:
+//!    - Stateless parser/formatter operating atomically on the configured local `TODOS.md` file.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and `enforces_20_item_cap_top_3_focus_tag_colors_check_uncheck_and_edit` unit tests.
 
 use std::fs;
 use std::path::Path;

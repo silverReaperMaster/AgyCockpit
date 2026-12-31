@@ -2,26 +2,44 @@
 //! - @file:      server/src/main.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Entry point for `agy-cockpit-server` (`127.0.0.1:4320` HTTP/SSE/MCP daemon + `--mcp` stdio mode) with `~/.agy-cockpit/bin/` shadow-binary hotswap, bridge poller, and HUD watchdog.
+//!    - Binary entry point for `agy-cockpit-server` (`127.0.0.1:4320` HTTP/SSE/MCP daemon + `--mcp` stdio mode + CLI submodes) orchestrating shadow-binary hotswap, watchers, bridge poller, and HUD watchdog.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: CLI flag parsing, Tokio multi-thread runtime bootstrap, loopback listener bind (`127.0.0.1:<port>`), and periodic background task scheduling.
+//!    - Excludes: HTTP/MCP route handlers (`routes.rs`, `mcp_server.rs`), SQLite/RAM store internals (`store.rs`), and detached CLI subcommands (`cli_ops.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Bind strictly to IPv4 loopback `127.0.0.1:<port>` (default `:4320`); never bind `0.0.0.0` or external interfaces.
+//!    - Never read, store, or proxy Google OAuth tokens or model inference streams.
+//! 4. DATA & MUTABILITY:
+//!    - Initializes one shared `CockpitStore` instance and clones lightweight `Arc` handles into Axum and background Tokio tasks.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and `cargo test -p agy-cockpit-server`.
 
 mod agy_annotations;
+mod agy_asks;
 mod agy_catalog;
 mod agy_cockpit;
 mod agy_hygiene;
+mod agy_hygiene_sweep;
+mod agy_hygiene_triage;
 mod agy_radar_parse;
+mod agy_summaries_meta;
 mod agy_todos;
 mod agy_token_burn;
+mod agy_token_burn_10m;
+mod agy_token_burn_agg;
+mod agy_transcript_scan;
 mod antigravity_bridge;
 mod antigravity_rpc;
 mod cli_ops;
 mod fs_watcher;
 mod hotswap;
+mod mcp_schemas;
 mod mcp_server;
+mod platform;
 mod routes;
+mod routes_security;
 mod store;
+mod store_hud;
 
 use std::env;
 use std::net::SocketAddr;
@@ -142,14 +160,23 @@ fn main() {
         hotswap::BootstrapMode::RunHere(rt) => rt,
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("Failed building Tokio runtime: {e}");
             std::process::exit(1);
         }
     };
-    runtime.block_on(run_server(port, db_path, stdio_mcp, hotswap_handoff, shadow_rt));
+    runtime.block_on(run_server(
+        port,
+        db_path,
+        stdio_mcp,
+        hotswap_handoff,
+        shadow_rt,
+    ));
 }
 
 async fn run_server(
@@ -163,7 +190,10 @@ async fn run_server(
     let store = match CockpitStore::init(resolved_db.clone(), port) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed initializing CockpitStore at {}: {e}", resolved_db.display());
+            eprintln!(
+                "Failed initializing CockpitStore at {}: {e}",
+                resolved_db.display()
+            );
             std::process::exit(1);
         }
     };
@@ -176,32 +206,42 @@ async fn run_server(
         return;
     }
 
-    // Start coalescing atomic `hud_state.json` writer and materialize initial live state at boot.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let retry_handoff = hotswap_handoff || shadow_rt.as_ref().is_some_and(|r| r.handoff);
+    let listener = match bind_listener_with_retry(addr, retry_handoff).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("agy-cockpit-server failed binding http://{addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "agy-cockpit-server listening on http://{addr} (MCP: http://{addr}/mcp, DB: {})",
+        resolved_db.display()
+    );
+
     store.start_hud_state_writer();
     {
         let boot_store = store.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            boot_store.refresh_unread_state(None);
-            boot_store.refresh_token_burn_tick();
-            let _ = boot_store.write_hud_state_if_changed();
-        })
-        .await;
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                boot_store.refresh_unread_state(None);
+                boot_store.refresh_token_burn_tick();
+                let _ = boot_store.write_hud_state_if_changed();
+            })
+            .await;
+        });
     }
 
-    // Re-launch Monitor-2 HUD on startup if hud_enabled was previously toggled ON (mutex-guarded).
     if let Ok(focus) = store.get_cockpit_focus_state()
         && focus.hud_enabled
     {
         store.ensure_hud_running_if_enabled();
     }
 
-    // Native Win32 ReadDirectoryChangesW source watchers (TODOS.md, brain/, summaries.db, projects/*.json).
     fs_watcher::spawn_source_watchers(store.clone());
-
-    // Zero-idle-cost Antigravity bridge poller (only calls GetConversation while >=1 session is Running).
     antigravity_bridge::spawn_bridge_session_poller(store.clone());
 
-    // Zero-token 5-minute background hygiene tick: sweeps overflow `status:closed` anchors, >5h DONE, and 4h Close-Triage.
     let tick_store = store.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
@@ -212,7 +252,6 @@ async fn run_server(
         }
     });
 
-    // 30-second HUD self-healing watchdog + 60-second quiet-window Carbon/active-chat expiry check.
     let burn_store = store.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -232,7 +271,6 @@ async fn run_server(
         }
     });
 
-    // Lightweight 15-second LS conversation digest diff (zero RPCs unless an SSE subscriber is connected).
     let ls_store = store.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -247,20 +285,6 @@ async fn run_server(
             }
         }
     });
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let retry_handoff = hotswap_handoff || shadow_rt.as_ref().is_some_and(|r| r.handoff);
-    let listener = match bind_listener_with_retry(addr, retry_handoff).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("agy-cockpit-server failed binding http://{addr}: {e}");
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "agy-cockpit-server listening on http://{addr} (MCP: http://{addr}/mcp, DB: {})",
-        resolved_db.display()
-    );
 
     let app = routes::build_router(store.clone());
     if let Some(rt) = shadow_rt {

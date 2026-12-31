@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "mcp": {
+    "agy-cockpit": {
       "url": "http://127.0.0.1:4320/mcp"
     }
   }

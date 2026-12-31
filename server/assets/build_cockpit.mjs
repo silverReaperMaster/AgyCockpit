@@ -3,10 +3,17 @@
  * - @file:      server/assets/build_cockpit.mjs
  *
  * 1. RESPONSIBILITY:
- *    - Summary:   Auto-discovered module at `server/assets/build_cockpit.mjs`.
+ *    - Summary:   Deterministic `esbuild` bundler compiling modular `server/assets/*.mjs` sources and CSS tokens into self-contained `server/assets/cockpit.html` for MCP Apps (`ui://agy-cockpit/*`) and standalone loopback `/ui/*` routes.
+ * 2. SCOPE & BOUNDARIES:
+ *    - Allows:    node:fs, node:path, node:module, node:url, local esbuild, server/assets/*.mjs
+ *    - Prohibits: Network fetches, runtime secret embedding, server/src/**, hud/**
  * 3. INVARIANTS & CONSTRAINTS:
- *    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
- *    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+ *    - Do:        Inline minified IIFE bundle cleanly with escaped `<\/script>` tags and placeholder tokens (`{{AGY_VIEW_MODE}}`, `{{AGY_SERVER_PORT}}`, `{{AGY_AUTH_TOKEN}}`).
+ *    - Never:     Never read, store, or embed Google OAuth tokens, local `auth.token` secrets, `ANTIGRAVITY_CSRF_TOKEN` session nonces, or `cockpit.db` state into `cockpit.html`.
+ * 4. DATA & MUTABILITY:
+ *    - Owns:      Build-time generation of `server/assets/cockpit.html`.
+ * 5. VERIFICATION & SIGN-OFF:
+ *    - Tests:     `node server/assets/build_cockpit.mjs` & `python -X utf8 scripts/publish_public.py --dry-run`
  */
 
 import fs from 'node:fs';
@@ -21,7 +28,7 @@ const searchBases = [
 ];
 
 let esbuildMod = null;
-let nodePaths = [];
+const nodePaths = [];
 for (const base of searchBases) {
   const nm = path.join(base, 'node_modules');
   if (fs.existsSync(path.join(nm, 'esbuild'))) {

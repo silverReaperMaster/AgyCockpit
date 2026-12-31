@@ -2,11 +2,17 @@
 //! - @file:      hud/src/hotswap.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Shadow-binary runner (`~/.agy-cockpit/bin/agy-hud.exe`) and lock-free target rebuild watcher enabling LNK1104-free cargo builds and seamless Win32 HUD hot-respawn.
+//!    - Summary:   Shadow-binary runner (`~/.agy-cockpit/bin/agy-hud[.exe]`) and lock-free `target/` rebuild watcher enabling `LNK1104`-free `cargo` builds and seamless HUD hot-respawn.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Allows:    std::{env, fs, io, path, process, sync, thread, time}, crate::platform
+//!    - Prohibits: windows crate, raw Win32 FFI, server/**, tokio, axum, webview runtimes, unsafe blocks
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Shadow-run `agy-hud.exe` from `~/.agy-cockpit/bin/` and retire locked `.exe`s via NTFS `.old.exe` rename.
-//!    - Do:        Require 2 settled `(len, mtime)` ticks plus a distinct 64-bit FNV-1a hash before signalling `WM_APP_HOTSWAP` so the UI thread releases tray icon and singleton mutex prior to spawning `--hotswap-handoff`.
-//!    - Never:     Never pull axum, tokio, or server crate dependencies into hud/.
+//!    - Do:        Stage and run from `~/.agy-cockpit/bin/`, retire locked binaries via `.old` rename, and require 2 settled `(len, mtime)` ticks plus a distinct 64-bit FNV-1a hash before signalling hotswap.
+//!    - Never:     Never leave `target/release/` or `target/debug/` locked by the long-lived HUD process, and never use `.unwrap()` / `.expect()` outside `#[cfg(test)]`.
+//! 4. DATA & MUTABILITY:
+//!    - Owns:      `BootstrapMode`, `ShadowWatchRuntime`, `StagedRebuild`, and `~/.agy-cockpit/bin/agy-hud[.exe].watch` breadcrumb.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Tests:     `cargo clippy -p agy-hud --all-targets -- -D warnings` & `cargo test -p agy-hud`
 
 use std::env;
 use std::fs::{self, File};
@@ -16,8 +22,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use crate::win32_ffi::{HWND, PostMessageW, WM_APP_HOTSWAP};
 
 pub const HUD_BIN_NAME: &str = if cfg!(windows) {
     "agy-hud.exe"
@@ -106,6 +110,7 @@ fn compute_binary_hash(path: &Path) -> Option<u64> {
 
 pub fn cleanup_stale_shadow_files(shadow_dir: &Path) {
     let current_key = env::current_exe().ok().map(|p| norm_path_key(&p));
+    let exe_suffix = env::consts::EXE_SUFFIX;
     let stem_prefix = format!("{}-", HUD_BIN_NAME.trim_end_matches(".exe")).to_ascii_lowercase();
     let Ok(entries) = fs::read_dir(shadow_dir) else {
         return;
@@ -119,8 +124,17 @@ pub fn cleanup_stale_shadow_files(shadow_dir: &Path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_fallback = name.starts_with(&stem_prefix) && name.ends_with(".exe");
-        if (name.starts_with("agy-hud") && (name.ends_with(".old.exe") || name.ends_with(".old") || is_fallback))
+        let is_fallback = name.starts_with(&stem_prefix)
+            && if exe_suffix.is_empty() {
+                name[stem_prefix.len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                    && name.len() > stem_prefix.len()
+            } else {
+                name.ends_with(exe_suffix)
+            };
+        if (name.starts_with("agy-hud")
+            && (name.ends_with(".old.exe") || name.ends_with(".old") || is_fallback))
             || (name.starts_with(".agy-hud") && name.ends_with(".tmp"))
         {
             let _ = fs::remove_file(&path);
@@ -161,15 +175,16 @@ pub fn stage_to_shadow(src: &Path, shadow_dir: &Path) -> Result<PathBuf, String>
     let tmp = shadow_dir.join(format!(".{HUD_BIN_NAME}.{pid}.{ts}.tmp"));
     fs::copy(src, &tmp).map_err(|e| format!("copy hud to shadow tmp: {e}"))?;
 
+    let exe_suffix = env::consts::EXE_SUFFIX;
     if dest.exists() && fs::remove_file(&dest).is_err() {
-        let retired = shadow_dir.join(format!("{HUD_BIN_NAME}.{pid}.{ts}.old.exe"));
+        let retired = shadow_dir.join(format!("{HUD_BIN_NAME}.{pid}.{ts}.old{exe_suffix}"));
         let _ = fs::rename(&dest, &retired);
     }
     if fs::rename(&tmp, &dest).is_ok() {
         return Ok(dest);
     }
     let stem = HUD_BIN_NAME.trim_end_matches(".exe");
-    let fallback = shadow_dir.join(format!("{stem}-{ts}.exe"));
+    let fallback = shadow_dir.join(format!("{stem}-{ts}{exe_suffix}"));
     if let Err(e) = fs::rename(&tmp, &fallback) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("rename hud fallback: {e}"));
@@ -191,7 +206,11 @@ fn save_watch_breadcrumb(shadow_dir: &Path, target_exe: &Path) {
 fn read_watch_breadcrumb(shadow_dir: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(watch_breadcrumb_path(shadow_dir)).ok()?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() { None } else { Some(PathBuf::from(trimmed)) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
 }
 
 fn push_candidate(out: &mut Vec<PathBuf>, shadow_dir: &Path, candidate: PathBuf) {
@@ -213,17 +232,41 @@ fn collect_watch_candidates(explicit_watch: Option<&Path>, shadow_dir: &Path) ->
         push_candidate(&mut out, shadow_dir, saved);
     }
     if let Some(rt_target) = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        push_candidate(&mut out, shadow_dir, rt_target.join("release").join(HUD_BIN_NAME));
-        push_candidate(&mut out, shadow_dir, rt_target.join("debug").join(HUD_BIN_NAME));
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            rt_target.join("release").join(HUD_BIN_NAME),
+        );
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            rt_target.join("debug").join(HUD_BIN_NAME),
+        );
     }
     if let Some(ct_target) = option_env!("CARGO_TARGET_DIR").map(PathBuf::from) {
-        push_candidate(&mut out, shadow_dir, ct_target.join("release").join(HUD_BIN_NAME));
-        push_candidate(&mut out, shadow_dir, ct_target.join("debug").join(HUD_BIN_NAME));
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            ct_target.join("release").join(HUD_BIN_NAME),
+        );
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            ct_target.join("debug").join(HUD_BIN_NAME),
+        );
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Some(repo_root) = manifest_dir.parent() {
-        push_candidate(&mut out, shadow_dir, repo_root.join("target").join("release").join(HUD_BIN_NAME));
-        push_candidate(&mut out, shadow_dir, repo_root.join("target").join("debug").join(HUD_BIN_NAME));
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            repo_root.join("target").join("release").join(HUD_BIN_NAME),
+        );
+        push_candidate(
+            &mut out,
+            shadow_dir,
+            repo_root.join("target").join("debug").join(HUD_BIN_NAME),
+        );
     }
     out
 }
@@ -290,7 +333,9 @@ pub fn prepare_process(
     cleanup_stale_shadow_files(&shadow_dir);
     let watch_candidates = collect_watch_candidates(explicit_watch, &shadow_dir);
     let running_hash = compute_binary_hash(&current_exe).unwrap_or(0);
-    let self_mtime_ns = file_len_and_mtime_ns(&current_exe).map(|(_, m)| m).unwrap_or(0);
+    let self_mtime_ns = file_len_and_mtime_ns(&current_exe)
+        .map(|(_, m)| m)
+        .unwrap_or(0);
 
     if !handoff
         && let Some((newest_src, newest_mtime)) = newest_existing_candidate(&watch_candidates)
@@ -320,10 +365,10 @@ pub fn prepare_process(
     }))
 }
 
-/// Polls watched `target/` `agy-hud.exe` every 900 ms and posts `WM_APP_HOTSWAP` to the Win32 bar window when a new build settles.
+/// Polls watched `target/` `agy-hud[.exe]` every 900 ms and triggers platform hotswap when a new build settles.
 pub fn spawn_rebuild_watcher(
     rt: ShadowWatchRuntime,
-    hwnd_bits: usize,
+    window_token: usize,
     pending_slot: Arc<Mutex<Option<StagedRebuild>>>,
 ) {
     thread::spawn(move || {
@@ -369,13 +414,38 @@ pub fn spawn_rebuild_watcher(
                         source_exe: cand_path,
                     });
                 }
-                if hwnd_bits != 0 {
-                    unsafe {
-                        let _ = PostMessageW(hwnd_bits as HWND, WM_APP_HOTSWAP, 0, 0);
-                    }
-                }
+                crate::platform::notify_hud_hotswap(window_token);
                 return;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_to_shadow_and_cleanup_handle_platform_suffix() {
+        let root = env::temp_dir().join(format!("agy_hud_hotswap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target_dir = root.join("target").join("release");
+        let shadow_dir = root.join("shadow_bin");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&shadow_dir).unwrap();
+
+        let stale_old = shadow_dir.join(format!("{HUD_BIN_NAME}.1.1.old{}", env::consts::EXE_SUFFIX));
+        let stale_tmp = shadow_dir.join(format!(".{HUD_BIN_NAME}.1.1.tmp"));
+        fs::write(&stale_old, b"old").unwrap();
+        fs::write(&stale_tmp, b"tmp").unwrap();
+
+        let src = target_dir.join(HUD_BIN_NAME);
+        fs::write(&src, b"fake-hud-binary-v1").unwrap();
+        let staged = stage_to_shadow(&src, &shadow_dir).expect("stage hud");
+        assert!(is_in_dir(&staged, &shadow_dir));
+        assert!(!stale_old.exists());
+        assert!(!stale_tmp.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

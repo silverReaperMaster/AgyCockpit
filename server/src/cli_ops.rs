@@ -2,10 +2,17 @@
 //! - @file:      server/src/cli_ops.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Native cross-platform CLI operations for `agy-cockpit-server`: `--daemon` (detached `CREATE_NO_WINDOW`), `--hook` (fast `< 5 ms` Antigravity lifecycle hook), `title` (`set_chat_status` CLI), `--install`, and `--doctor`.
+//!    - Native cross-platform CLI submodes for `agy-cockpit-server`: `--daemon` detached launcher, `--hook` (`< 5 ms` fail-open Antigravity lifecycle hook), `title` (`set_chat_status` CLI), `--install`, and `--doctor`.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `run_daemon_launch`, `run_hook_mode`, `run_title_cli`, `run_install`, `run_doctor`, and bounded `256 KiB` `append_hook_log`.
+//!    - Excludes: Long-running Tokio HTTP/SSE server loop (`main.rs`) and shadow binary FNV-1a rebuild watcher (`hotswap.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Always exit `0` from `--hook` (fail open) and print `{"decision":"allow"}` for `Stop` events.
-//!    - Do:        Keep `auth.token` strictly inside `~/.agy-cockpit/` and send via `X-Agy-Token`.
+//!    - Always exit `0` from `--hook` (fail open) and emit `{"decision":"allow"}` on `Stop` events; launch `--daemon` ONLY when port `:4320` is genuinely unreachable (never on `401`/`500` HTTP statuses).
+//!    - Never log `auth.token`, `ANTIGRAVITY_CSRF_TOKEN`, or user prompt content to `hook.log`.
+//! 4. DATA & MUTABILITY:
+//!    - Reads `~/.agy-cockpit/auth.token`, rotates `hook.log` at `256 KiB` (`hook.log.old`), and stages binaries/plugins during `--install`.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and `401` classification + `hook.log` rotation unit tests.
 
 use std::env;
 use std::fs;
@@ -217,13 +224,7 @@ pub fn run_daemon_launch(port: u16, db_path: Option<&Path>) -> i32 {
     if let Some(db) = db_path {
         cmd.arg("--db").arg(db);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
+    crate::platform::configure_detached_command(&mut cmd);
     if cmd.spawn().is_ok() { 0 } else { 1 }
 }
 
@@ -492,13 +493,38 @@ pub fn run_install(port: u16, db_path: Option<PathBuf>) -> i32 {
             let mcp_cfg = plugin_dst.join("mcp_config.json");
             let updated = serde_json::to_string_pretty(&json!({
                 "mcpServers": {
-                    "mcp": {
+                    "agy-cockpit": {
                         "url": format!("http://127.0.0.1:{port}/mcp")
                     }
                 }
             }))
             .unwrap_or_default();
             let _ = fs::write(&mcp_cfg, updated.as_bytes());
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sh_hook = plugin_dst.join("hooks").join("agy_cockpit_hook.sh");
+            if let Ok(meta) = fs::metadata(&sh_hook) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&sh_hook, perms);
+            }
+            let hooks_cfg = plugin_dst.join("hooks.json");
+            let posix_hooks = serde_json::to_string_pretty(&json!({
+                "agy-cockpit-lifecycle-and-autostart": {
+                    "enabled": true,
+                    "SessionStart": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }],
+                    "PreInvocation": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }],
+                    "PostToolUse": [{
+                        "matcher": "edit_file|write_file",
+                        "hooks": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }]
+                    }],
+                    "Stop": [{ "type": "command", "command": "sh ./hooks/agy_cockpit_hook.sh", "timeout": 4 }]
+                }
+            }))
+            .unwrap_or_default();
+            let _ = fs::write(&hooks_cfg, posix_hooks.as_bytes());
         }
         println!("  [OK] Installed Antigravity plugin: {}", plugin_dst.display());
     } else {
@@ -624,12 +650,12 @@ pub fn run_doctor(port: u16, db_path: Option<PathBuf>) -> i32 {
             .map(|b| b.paired)
             .unwrap_or(false);
         println!(
-            "  [{}] IDE pairing   : {}",
+            "  [{}] Loopback hook : {}",
             if paired { "OK" } else { "WARN" },
             if paired {
-                "paired"
+                "connected (local ConversationService session active)"
             } else {
-                "waiting for 1st Antigravity message (enable plugin in Plugins Manager)"
+                "waiting for 1st Antigravity message (enable 'AgyCockpit' in Plugins Manager)"
             }
         );
         println!(

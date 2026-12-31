@@ -3,19 +3,20 @@
  * - @file:      server/assets/todos_view.mjs
  *
  * 1. RESPONSIBILITY:
- *    - Summary:   Dedicated `ui://agy-cockpit/todos.html` Todo Checklist MCP App view (`open_todos`) and tactile checkbox renderer.
+ *    - Summary:   Dedicated `ui://agy-cockpit/todos.html` Todo Checklist MCP App view (`open_todos`), Markdown `conversation://` link chip formatter, and tactile checkbox event wiring.
+ * 2. SCOPE & BOUNDARIES:
+ *    - Allows:    ./cockpit_utils.mjs
+ *    - Prohibits: Direct network calls, server/src/**, hud/**
  * 3. INVARIANTS & CONSTRAINTS:
- *    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
- *    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+ *    - Do:        Escape all todo text via `esc()` before Markdown link/code substitution, enforce 2-click `Clear Done` confirmation, and preserve Undo payloads on item drops.
+ *    - Never:     Never read, store, or proxy Google OAuth tokens or model streams; never commit local session nonces, `auth.token`, or `cockpit.db` state into Git.
+ * 4. DATA & MUTABILITY:
+ *    - Owns:      `renderTodosTopBar`, `renderTodosWorkspace`, and `wireTodosEvents` DOM bindings.
+ * 5. VERIFICATION & SIGN-OFF:
+ *    - Tests:     `node server/assets/build_cockpit.mjs` & `python -X utf8 scripts/publish_public.py --dry-run`
  */
 
-function esc(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { esc } from './cockpit_utils.mjs';
 
 /**
  * Formats todo text into crisp HTML:
@@ -172,7 +173,9 @@ export function renderTodosWorkspace(snap, state) {
   const topList = td.top_focus || [];
   const queueList = td.queue || [];
   const doneList = td.recent_done || [];
-  const activeProjs = (snap?.projects || []).filter((p) => p.lifecycle === 'active' && p.workspace_path);
+  const activeProjs = (snap?.projects || []).filter(
+    (p) => p.lifecycle === 'active' && p.workspace_path
+  );
   const pct = Math.min(100, Math.round(((td.active_count || 0) / (td.cap || 20)) * 100));
 
   const projFilter = (state.todoProjFilter || '').trim().toLowerCase();
@@ -214,14 +217,17 @@ export function renderTodosWorkspace(snap, state) {
       <div class="row-gap">
         <span class="muted-xs">Project tag:</span>
         <button class="btn btn-xs ${!state.todoTagProj ? 'btn-primary' : 'btn-ghost'}" data-tag-proj="">🎯 None</button>
-        ${activeProjs.slice(0, 6).map((p) => {
-          const isTag = state.todoTagProj === p.name;
-          return `
+        ${activeProjs
+          .slice(0, 6)
+          .map((p) => {
+            const isTag = state.todoTagProj === p.name;
+            return `
             <button class="btn btn-xs ${isTag ? 'btn-primary' : 'btn-ghost'}" data-tag-proj="${esc(p.name)}" title="Add to TODOS.md tagged [${esc(p.name)}]">
               ${esc(p.color_icon)} ${esc(p.name.slice(0, 14))}
             </button>
           `;
-        }).join('')}
+          })
+          .join('')}
       </div>
     </div>
 
@@ -237,18 +243,24 @@ export function renderTodosWorkspace(snap, state) {
           distinctProjects.length > 0
             ? `<div class="btn-group">
                  <button class="btn btn-xs ${!projFilter ? 'btn-primary' : 'btn-ghost'}" data-todo-pfilter="">All Lanes</button>
-                 ${distinctProjects.slice(0, 6).map((p) => `
+                 ${distinctProjects
+                   .slice(0, 6)
+                   .map(
+                     (p) => `
                    <button class="btn btn-xs ${projFilter === p.name.toLowerCase() ? 'btn-primary' : 'btn-ghost'}" data-todo-pfilter="${esc(p.name)}">
                      ${esc(p.icon)} ${esc(p.name.slice(0, 12))}
                    </button>
-                 `).join('')}
+                 `
+                   )
+                   .join('')}
                </div>`
             : ''
         }
         ${
           doneList.length > 0
             ? (() => {
-                const armed = state.confirmClearDoneUntil && Date.now() <= state.confirmClearDoneUntil;
+                const armed =
+                  state.confirmClearDoneUntil && Date.now() <= state.confirmClearDoneUntil;
                 return `<button id="btnClearDoneTodos" class="btn btn-xs ${armed ? 'btn-pin-active' : 'btn-ghost'}" title="Clear all checked-off items from Recently Done (2-click confirm)">${armed ? `🧹 Confirm Clear (${doneList.length})?` : `🧹 Clear Done (${doneList.length})`}</button>`;
               })()
             : ''
@@ -299,7 +311,9 @@ export function renderTodosWorkspace(snap, state) {
 
 export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, render, app }) {
   const inpTodo = document.getElementById('inpTodoAdd');
-  inpTodo?.addEventListener('input', (e) => { state.todoDraft = e.target.value; });
+  inpTodo?.addEventListener('input', (e) => {
+    state.todoDraft = e.target.value;
+  });
   const submitTodo = () => {
     const txt = state.todoDraft.trim();
     if (!txt) return;
@@ -315,7 +329,9 @@ export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, 
       '__todo_add__'
     );
   };
-  inpTodo?.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitTodo(); });
+  inpTodo?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitTodo();
+  });
   document.getElementById('btnTodoAdd')?.addEventListener('click', submitTodo);
   document.getElementById('btnTodoTopToggle')?.addEventListener('click', () => {
     state.todoTopCheck = !state.todoTopCheck;
@@ -409,7 +425,9 @@ export function wireTodosEvents(root, state, { callCockpit, copyText, setToast, 
     }
     callCockpit('cockpit_todos', { op: 'edit', item_id: id, text: clean }, id);
   };
-  inpEdit?.addEventListener('input', (e) => { state.editingTodoText = e.target.value; });
+  inpEdit?.addEventListener('input', (e) => {
+    state.editingTodoText = e.target.value;
+  });
   inpEdit?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') commitEdit(inpEdit.getAttribute('data-edit-id'));
     if (e.key === 'Escape') {

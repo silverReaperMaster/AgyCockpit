@@ -2,11 +2,17 @@
 //! - @file:      server/src/fs_watcher.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Zero-crate Win32 `ReadDirectoryChangesW` source watchers (`TODOS.md`, `brain/*/transcript.jsonl`, `conversation_summaries.db`, `projects/*.json`) with debounced SSE + `hud_state.json` emission.
+//!    - Portable source-file watcher coordinator (`TODOS.md`, `brain/*/transcript.jsonl`, `conversation_summaries.db`, `projects/*.json`, `annotations/*.pbtxt`) driving debounced SSE and `hud_state.json` refreshes.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: Relevance predicates (`is_relevant_*`), watcher thread registration, and the multi-deadline Tokio debounce loop.
+//!    - Excludes: OS-specific `ReadDirectoryChangesW` / polling syscalls (delegated to `crate::platform::watch_directory_loop`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Never watch Active project workspaces recursively (`bWatchSubtree = 0`) so `cargo build` and `git` activity never flood notifications.
-//!    - Do:        Keep `FILE_NOTIFY_INFORMATION` buffers 4-byte aligned and bounds-checked.
-//!    - Never:     Never add external watcher crates or poll files in a tight loop when blocked in the NT kernel.
+//!    - Never watch project source workspaces recursively (`watch_subtree = false` on `TODOS.md` parent dirs) so `cargo build` and `git` activity never flood notifications.
+//!    - Zero `unsafe` blocks or raw OS `#[cfg]` branches inside `fs_watcher.rs`.
+//! 4. DATA & MUTABILITY:
+//!    - Shares dynamic `TODOS.md` target filename via `Arc<RwLock<String>>` and coordinates signals over an unbounded Tokio `mpsc` channel.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and relevance-filter unit tests.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -18,6 +24,7 @@ use tokio::time::Instant;
 
 use crate::agy_annotations::annotations_dir_path;
 use crate::agy_radar_parse::{brain_dir_path, gemini_home_dir, summaries_db_path};
+use crate::platform::watch_directory_loop;
 use crate::store::CockpitStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +70,9 @@ pub fn is_relevant_antigravity_root_change(rel_name: &str) -> bool {
     let fname = file_name_lower(rel_name);
     matches!(
         fname.as_str(),
-        "conversation_summaries.db" | "conversation_summaries.db-wal" | "conversation_summaries.db-shm"
+        "conversation_summaries.db"
+            | "conversation_summaries.db-wal"
+            | "conversation_summaries.db-shm"
     )
 }
 
@@ -83,250 +92,40 @@ fn annotation_id_from_rel_name(rel_name: &str) -> Option<String> {
     (!stem.is_empty() && !stem.contains(".tmp")).then(|| stem.to_string())
 }
 
-#[cfg(any(windows, test))]
-fn parse_notify_filenames(buf: &[u8], returned: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let max_len = returned.min(buf.len());
-    let mut offset = 0usize;
-    while offset + 12 <= max_len {
-        let next_offset = u32::from_le_bytes([
-            buf[offset],
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-        ]) as usize;
-        let name_byte_len = u32::from_le_bytes([
-            buf[offset + 8],
-            buf[offset + 9],
-            buf[offset + 10],
-            buf[offset + 11],
-        ]) as usize;
-        let name_start = offset + 12;
-        if name_start + name_byte_len > max_len {
-            break;
-        }
-        if name_byte_len >= 2 && name_byte_len.is_multiple_of(2) {
-            let u16_count = name_byte_len / 2;
-            let mut units = Vec::with_capacity(u16_count);
-            for i in 0..u16_count {
-                let b0 = buf[name_start + i * 2];
-                let b1 = buf[name_start + i * 2 + 1];
-                units.push(u16::from_le_bytes([b0, b1]));
-            }
-            out.push(String::from_utf16_lossy(&units));
-        }
-        if next_offset == 0 {
-            break;
-        }
-        offset = match offset.checked_add(next_offset) {
-            Some(next) if next > offset => next,
-            _ => break,
-        };
-    }
-    out
-}
-
-#[cfg(windows)]
-mod win {
-    use std::ffi::c_void;
-    use std::path::Path;
-    use std::ptr::{null, null_mut};
-    use std::time::Duration;
-
-    use super::parse_notify_filenames;
-
-    #[allow(clippy::upper_case_acronyms)]
-    type HANDLE = *mut c_void;
-    #[allow(clippy::upper_case_acronyms)]
-    type BOOL = i32;
-    #[allow(clippy::upper_case_acronyms)]
-    type DWORD = u32;
-
-    const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
-    const FILE_LIST_DIRECTORY: DWORD = 0x0001;
-    const FILE_SHARE_READ: DWORD = 0x0001;
-    const FILE_SHARE_WRITE: DWORD = 0x0002;
-    const FILE_SHARE_DELETE: DWORD = 0x0004;
-    const OPEN_EXISTING: DWORD = 3;
-    const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
-    const FILE_NOTIFY_CHANGE_FILE_NAME: DWORD = 0x0000_0001;
-    const FILE_NOTIFY_CHANGE_DIR_NAME: DWORD = 0x0000_0002;
-    const FILE_NOTIFY_CHANGE_SIZE: DWORD = 0x0000_0008;
-    const FILE_NOTIFY_CHANGE_LAST_WRITE: DWORD = 0x0000_0010;
-    const ERROR_NOTIFY_ENUM_DIR: DWORD = 1022;
-
-    #[repr(C, align(4))]
-    struct NotifyBuf([u8; 16384]);
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateFileW(
-            lpFileName: *const u16,
-            dwDesiredAccess: DWORD,
-            dwShareMode: DWORD,
-            lpSecurityAttributes: *const c_void,
-            dwCreationDisposition: DWORD,
-            dwFlagsAndAttributes: DWORD,
-            hTemplateFile: HANDLE,
-        ) -> HANDLE;
-        fn ReadDirectoryChangesW(
-            hDirectory: HANDLE,
-            lpBuffer: *mut c_void,
-            nBufferLength: DWORD,
-            bWatchSubtree: BOOL,
-            dwNotifyFilter: DWORD,
-            lpBytesReturned: *mut DWORD,
-            lpOverlapped: *mut c_void,
-            lpCompletionRoutine: *const c_void,
-        ) -> BOOL;
-        fn CloseHandle(hObject: HANDLE) -> BOOL;
-        fn GetLastError() -> DWORD;
-    }
-
-    fn to_wide_path(p: &Path) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    pub fn watch_directory_loop<F, G>(dir: &Path, watch_subtree: bool, matches: F, on_hit: G)
-    where
-        F: Fn(&str) -> bool,
-        G: Fn(Option<&[String]>) -> bool,
-    {
-        let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE;
-        let mut buf = NotifyBuf([0u8; 16384]);
-
-        loop {
-            if !dir.is_dir() {
-                std::thread::sleep(Duration::from_secs(5));
-                continue;
-            }
-            let wide = to_wide_path(dir);
-            let handle = unsafe {
-                CreateFileW(
-                    wide.as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                    null_mut(),
-                )
-            };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                std::thread::sleep(Duration::from_secs(3));
-                continue;
-            }
-
-            loop {
-                let mut returned: DWORD = 0;
-                let ok = unsafe {
-                    ReadDirectoryChangesW(
-                        handle,
-                        buf.0.as_mut_ptr().cast(),
-                        buf.0.len() as DWORD,
-                        i32::from(watch_subtree),
-                        notify_mask,
-                        &mut returned,
-                        null_mut(),
-                        null(),
-                    )
-                };
-                if ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_NOTIFY_ENUM_DIR {
-                        if !on_hit(None) {
-                            unsafe {
-                                let _ = CloseHandle(handle);
-                            }
-                            return;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-                if returned == 0 {
-                    // Buffer overflow fallback signals a dirty state so nothing is silently dropped.
-                    if !on_hit(None) {
-                        unsafe {
-                            let _ = CloseHandle(handle);
-                        }
-                        return;
-                    }
-                    continue;
-                }
-                let matched_names: Vec<String> = parse_notify_filenames(&buf.0, returned as usize)
-                    .into_iter()
-                    .filter(|n| matches(n))
-                    .collect();
-                if !matched_names.is_empty() && !on_hit(Some(&matched_names)) {
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
-                    return;
-                }
-            }
-
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-    }
-}
-
-#[cfg(windows)]
-fn spawn_dir_watcher<F>(dir: PathBuf, watch_subtree: bool, tx: mpsc::UnboundedSender<WatchSignal>, sig: WatchSignal, matches: F)
-where
+fn spawn_dir_watcher<F>(
+    dir: PathBuf,
+    watch_subtree: bool,
+    tx: mpsc::UnboundedSender<WatchSignal>,
+    sig: WatchSignal,
+    matches: F,
+) where
     F: Fn(&str) -> bool + Send + 'static,
 {
     std::thread::spawn(move || {
-        win::watch_directory_loop(&dir, watch_subtree, matches, |_| tx.send(sig.clone()).is_ok());
+        watch_directory_loop(&dir, watch_subtree, matches, |_| tx.send(sig.clone()).is_ok());
     });
 }
 
-#[cfg(windows)]
 fn spawn_annotations_watcher(dir: PathBuf, tx: mpsc::UnboundedSender<WatchSignal>) {
     std::thread::spawn(move || {
-        win::watch_directory_loop(
-            &dir,
-            false,
-            is_relevant_annotations_change,
-            |names| {
-                let sig = match names {
-                    None => WatchSignal::Annotations(None),
-                    Some(list) => {
-                        let ids: Vec<String> = list
-                            .iter()
-                            .filter_map(|n| annotation_id_from_rel_name(n))
-                            .collect();
-                        if ids.is_empty() {
-                            return true;
-                        }
-                        WatchSignal::Annotations(Some(ids))
+        watch_directory_loop(&dir, false, is_relevant_annotations_change, |names| {
+            let sig = match names {
+                None => WatchSignal::Annotations(None),
+                Some(list) => {
+                    let ids: Vec<String> = list
+                        .iter()
+                        .filter_map(|n| annotation_id_from_rel_name(n))
+                        .collect();
+                    if ids.is_empty() {
+                        return true;
                     }
-                };
-                tx.send(sig).is_ok()
-            },
-        );
+                    WatchSignal::Annotations(Some(ids))
+                }
+            };
+            tx.send(sig).is_ok()
+        });
     });
 }
-
-#[cfg(not(windows))]
-fn spawn_dir_watcher<F>(_dir: PathBuf, _watch_subtree: bool, _tx: mpsc::UnboundedSender<WatchSignal>, _sig: WatchSignal, _matches: F)
-where
-    F: Fn(&str) -> bool + Send + 'static,
-{
-}
-
-#[cfg(not(windows))]
-fn spawn_annotations_watcher(_dir: PathBuf, _tx: mpsc::UnboundedSender<WatchSignal>) {}
 
 fn register_todo_dirs(
     store: &CockpitStore,
@@ -398,7 +197,7 @@ pub fn spawn_source_watchers(store: CockpitStore) {
         is_relevant_projects_config_change,
     );
 
-    // 4. Non-recursive annotations watcher (`~/.gemini/antigravity/annotations/*.pbtxt`) for instant read/unread sync
+    // 4. Non-recursive annotations watcher (`~/.gemini/antigravity/annotations/*.pbtxt`)
     spawn_annotations_watcher(annotations_dir_path(), tx.clone());
 
     // 5. Initial dynamic non-recursive `TODOS.md` directory watcher
@@ -475,8 +274,8 @@ pub fn spawn_source_watchers(store: CockpitStore) {
                                 }
                             }
                         }
-                        let max_dl = ann_max_deadline
-                            .unwrap_or_else(|| now + Duration::from_millis(300));
+                        let max_dl =
+                            ann_max_deadline.unwrap_or_else(|| now + Duration::from_millis(300));
                         ann_max_deadline = Some(max_dl);
                         ann_deadline = Some((now + Duration::from_millis(80)).min(max_dl));
                     }
@@ -555,43 +354,23 @@ mod tests {
         assert!(!is_relevant_brain_change("abc-123\\scratch\\notes.md"));
 
         assert!(is_relevant_antigravity_root_change("conversation_summaries.db"));
-        assert!(is_relevant_antigravity_root_change("conversation_summaries.db-wal"));
+        assert!(is_relevant_antigravity_root_change(
+            "conversation_summaries.db-wal"
+        ));
         assert!(!is_relevant_antigravity_root_change("other.sqlite"));
 
         assert!(is_relevant_projects_config_change("38102aa8.json"));
         assert!(!is_relevant_projects_config_change("38102aa8.json.tmp"));
         assert!(!is_relevant_projects_config_change("README.md"));
 
-        assert!(is_relevant_annotations_change("5cca881b-410b-4b5d-9f0c-4852a5c265e9.pbtxt"));
+        assert!(is_relevant_annotations_change(
+            "5cca881b-410b-4b5d-9f0c-4852a5c265e9.pbtxt"
+        ));
         assert!(!is_relevant_annotations_change("5cca881b.pbtxt.tmp"));
         assert!(!is_relevant_annotations_change("notes.md"));
         assert_eq!(
             annotation_id_from_rel_name("dir\\5cca881b-410b-4b5d-9f0c-4852a5c265e9.pbtxt"),
             Some("5cca881b-410b-4b5d-9f0c-4852a5c265e9".to_string())
         );
-    }
-
-    #[test]
-    fn parse_notify_filenames_decodes_chained_entries_safely() {
-        let name1: Vec<u16> = "SIDETRACKS.md".encode_utf16().collect();
-        let name2: Vec<u16> = "TODOS.md".encode_utf16().collect();
-        let e1_len = 12 + name1.len() * 2;
-        let e1_padded = (e1_len + 3) & !3;
-        let mut buf = vec![0u8; e1_padded + 12 + name2.len() * 2];
-
-        buf[0..4].copy_from_slice(&(e1_padded as u32).to_le_bytes());
-        buf[8..12].copy_from_slice(&((name1.len() * 2) as u32).to_le_bytes());
-        for (i, u) in name1.iter().enumerate() {
-            buf[12 + i * 2..14 + i * 2].copy_from_slice(&u.to_le_bytes());
-        }
-
-        buf[e1_padded..e1_padded + 4].copy_from_slice(&0u32.to_le_bytes());
-        buf[e1_padded + 8..e1_padded + 12].copy_from_slice(&((name2.len() * 2) as u32).to_le_bytes());
-        for (i, u) in name2.iter().enumerate() {
-            buf[e1_padded + 12 + i * 2..e1_padded + 14 + i * 2].copy_from_slice(&u.to_le_bytes());
-        }
-
-        let names = parse_notify_filenames(&buf, buf.len());
-        assert_eq!(names, vec!["SIDETRACKS.md", "TODOS.md"]);
     }
 }

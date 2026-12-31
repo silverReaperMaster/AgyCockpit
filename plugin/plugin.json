@@ -1,8 +1,25 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-cockpit",
-  "displayName": "Antigravity Cockpit (Projects Switchboard, Attention Radar & Desktop HUD)",
-  "version": "0.1.0",
-  "description": "OS-level Human <-> Agent collaboration suite: full-page Projects Switchboard (Active/Parked sidebar hygiene + <15ms FTS5 search), cross-project Todos Checklist (open_todos + manage_todos), side-pane Attention Radar (waiting chats, North-Star Focus Anchor), chat color spines (set_chat_status), and zero-focus-steal Direct2D ask_architect Option A/B HUD.",
+  "displayName": "AgyCockpit",
+  "version": "0.2.0",
+  "description": "Projects Switchboard with <15ms FTS5 search, live TODOS/SIDETRACKS sync, Attention Radar, chat color spines, and a zero-focus-steal Option A/B HUD.",
+  "author": {
+    "name": "silverReaperMaster",
+    "url": "https://github.com/silverReaperMaster"
+  },
+  "homepage": "https://github.com/silverReaperMaster/AgyCockpit",
+  "repository": "https://github.com/silverReaperMaster/AgyCockpit",
+  "license": "MIT",
+  "keywords": [
+    "cockpit",
+    "hud",
+    "todos",
+    "projects",
+    "mcp-app",
+    "focus",
+    "multi-agent"
+  ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Projects Switchboard so I can park resting projects and search conversations",

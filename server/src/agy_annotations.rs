@@ -2,12 +2,17 @@
 //! - @file:      server/src/agy_annotations.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Zero-crate parser and incremental `(len, mtime)` cache for `~/.gemini/antigravity/annotations/<id>.pbtxt`, plus the deterministic local Unread / Read predicate correlated with `conversation_summaries.db`.
+//!    - Zero-crate textproto parser and incremental `(file_len, mtime_ns)` cache for `~/.gemini/antigravity/annotations/<id>.pbtxt`, plus the deterministic Unread/Read predicate.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `AnnotationReadState`, `ResolvedUnreadState`, `UnreadChatRow`, `AnnotationCache`, `annotations_dir_path`, `parse_annotation_pbtxt`, and `compute_is_unread`.
+//!    - Excludes: Cross-correlation with `conversation_summaries.db` and `hud_state.json` emission (`store_hud.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Ignore quoted string literals when parsing textproto keys so chat titles containing `marked_as_unread:true` or `last_user_view_time:{...}` never false-trigger.
-//!    - Do:        Keep `marked_as_unread == true` dominant over simultaneous `last_user_view_time` bumps written by Antigravity Desktop's "Mark as unread" action.
-//!    - Do:        Require `Some(last_user_view_time_ns)` for the `> 500 ms` idle delta so legacy/cron chats without a view watermark never spam false unread badges.
-//!    - Never:     Never write to `~/.gemini/antigravity/annotations/` or `conversation_summaries.db`.
+//!    - Skip quoted string literals during textproto lexing so chat titles containing `marked_as_unread:true` or `last_user_view_time:{...}` never false-trigger.
+//!    - Keep `marked_as_unread == true` dominant over simultaneous `last_user_view_time` bumps, and never write to `~/.gemini/antigravity/annotations/`.
+//! 4. DATA & MUTABILITY:
+//!    - Holds `HashMap<String, CachedAnnotationEntry>` behind `Arc<Mutex<...>>`, re-reading only `.pbtxt` files whose `(file_len, mtime_ns)` changed.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and textproto title-injection + incremental cache unit tests.
 
 use std::collections::{HashMap, HashSet};
 use std::env;

@@ -84,7 +84,7 @@ flowchart LR
     Broker["Tokio oneshot Broker\n(ask_architect A/B)"]
     Watcher["Win32 ReadDirectoryChangesW\n(Non-recursive <2ms sync)"]
     Catalog["Read-Only FTS5 & Transcript Scanner\n(Incremental mtime+size cache)"]
-    DB[("~/.agy-cockpit/cockpit.db\n(Local-only pairing & prefs)")]
+    DB[("~/.agy-cockpit/cockpit.db\n(Local prefs, focus & asks)")]
   end
 
   subgraph Disk["Local Markdown & IDE State"]
@@ -94,7 +94,7 @@ flowchart LR
 
   HUD["agy-hud (Win32 Direct2D)\nWS_EX_TOPMOST | WS_EX_NOACTIVATE"]
 
-  Hooks -->|Auto-pair & auto-boot| Daemon
+  Hooks -->|Lifecycle hook & auto-boot| Daemon
   Agent <-->|Streamable HTTP /mcp| Broker
   Agent <-->|manage_todos / set_main_project| Daemon
   Views <-->|SSE + MCP App RPC| Daemon
@@ -110,7 +110,21 @@ flowchart LR
 - **Zero-Crate Win32 HUD (`hud/`):** Depends only on `windows`, `serde`, and `serde_json` (zero `tokio` or webview runtime). Recovers automatically from `DXGI_ERROR_DEVICE_REMOVED` / GPU driver resets and coalesces passive refreshes (`0 Hz` idle, `5 Hz` ceiling).
 - **Non-Recursive Kernel Watchers (`server/src/fs_watcher.rs`):** Uses raw Win32 `ReadDirectoryChangesW` (`bWatchSubtree = 0` on project roots) so heavy `cargo build` or `git` churn never floods file notifications.
 - **Lock-Free Shadow Hotswap (`hotswap.rs`):** Both `agy-cockpit-server` and `agy-hud` stage and run from `~/.agy-cockpit/bin/`, leaving `target/release/` unlocked on Windows NTFS (`0` `LNK1104` linker errors) and hot-restarting in `< 200 ms` once a rebuilt binary settles (automatically deferred while any live `ask_architect` waiter is in-flight).
-- **Strict Loopback & Credential Hygiene:** `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` stay strictly inside local `~/.agy-cockpit/cockpit.db` and process RAM—never exposed in HTTP/MCP payloads—with strict loopback origin enforcement on `127.0.0.1:4320`.
+
+---
+
+## Security & Antigravity ToS Boundaries (Hard Red Lines)
+
+AgyCockpit is built strictly on Antigravity's **supported customization surfaces**—plugins, lifecycle hooks, and a local MCP server—and explicitly respects **Item 6 of the [Google Antigravity Terms of Service](https://antigravity.google/terms)**. Every boundary below is enforced in code and verifiable directly in the source:
+
+| Boundary (Red Line) | Enforced Invariant | Source Reference |
+| :--- | :--- | :--- |
+| **Zero OAuth, Account Credentials, or Model Proxying** | Never reads, stores, forwards, or proxies Google OAuth tokens, refresh tokens, `state.vscdb`, OS keychains, API keys, or model inference streams. | [`server/src/main.rs`](server/src/main.rs), [`server/src/mcp_server.rs`](server/src/mcp_server.rs) |
+| **Zero Runtime Modification or Process Scraping** | Never patches, hooks, or injects into Antigravity binaries/Electron resources, and never inspects running processes or command lines (`Get-Process`, `OpenProcess`, WMI). | Repo-wide (zero process/memory inspection) |
+| **Documented Local API Only** | Calls only the documented local loopback `product.v1.ConversationService` methods (`ListConversations`, `GetConversation`, `CreateConversation`, `UpdateConversation`)—never undocumented internal RPCs. | [`server/src/antigravity_rpc.rs`](server/src/antigravity_rpc.rs) |
+| **RAM-Only Ephemeral Session Pairing** | Accepts `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` only from Antigravity's own plugin lifecycle hook, holds them strictly in process RAM (`Debug`-redacted, non-serializable, never persisted to SQLite/disk, legacy tables scrubbed on boot), and never exposes them in HTTP, SSE, MCP payloads, or logs. | [`server/src/store.rs`](server/src/store.rs), [`server/src/routes_security.rs`](server/src/routes_security.rs) |
+| **Read-Only Antigravity Filesystem Access** | Reads **only** four local Antigravity metadata paths, strictly read-only: `~/.gemini/antigravity/conversation_summaries.db` (`SQLITE_OPEN_READ_ONLY`), `~/.gemini/antigravity/annotations/*.pbtxt`, `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`, and `~/.gemini/config/projects/*.json`. Never reads `~/.gemini/config/config.json` or credential files, and never writes under `~/.gemini/` (all AgyCockpit state stays inside `~/.agy-cockpit/`). | [`server/src/agy_catalog.rs`](server/src/agy_catalog.rs), [`server/src/agy_annotations.rs`](server/src/agy_annotations.rs), [`server/src/agy_transcript_scan.rs`](server/src/agy_transcript_scan.rs) |
+| **Strict Loopback & Zero Outbound Network** | Rejects non-loopback `ls_address` targets (`ip().is_loopback()`), enforces `Host`/`Origin` + per-install `X-Agy-Token` on `127.0.0.1:4320`, and makes zero outbound internet calls or telemetry requests. | [`server/src/antigravity_rpc.rs`](server/src/antigravity_rpc.rs), [`server/src/routes_security.rs`](server/src/routes_security.rs) |
 
 ---
 
@@ -147,7 +161,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Autostart
 ```
 This stages `agy-cockpit-server.exe`, `agy-hud.exe`, and `favicon.ico` into `~/.agy-cockpit/`, installs `plugin/` into `~/.gemini/config/plugins/agy-cockpit/`, creates a starter `~/.agy-cockpit/TODOS.md`, generates a local loopback `auth.token`, persists your port in `~/.agy-cockpit/port.cfg`, starts the detached daemon (zero VBScript), and runs `--doctor`.
 
-Afterwards, enable **Antigravity Cockpit** in Antigravity's **Plugins Manager** and send 1 message in any chat to auto-pair.
+Afterwards, enable **AgyCockpit** in Antigravity's **Plugins Manager** and send 1 message in any chat so the lifecycle hook connects your local loopback session.
 
 ### Manual Build & Health Check
 ```powershell

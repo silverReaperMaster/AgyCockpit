@@ -2,10 +2,17 @@
 //! - @file:      server/src/agy_radar_parse.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Pure Antigravity project JSON scanner, RFC3339 parser, title/badge normalizer, and 32KB `transcript.jsonl` tail reader.
+//!    - Pure Antigravity project config JSON scanner, integer RFC3339 nanosecond/millisecond parser, chat lifecycle badge/title normalizer, `32 KiB` `transcript.jsonl` tail signal reader, and paged `ListConversations` helper.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `TailSignal`, `gemini_home_dir`, `summaries_db_path`, `brain_dir_path`, `decode_file_uri`, `parse_rfc3339_ns`, `parse_rfc3339_ms`, `status_badge_for`, `parse_title_parts`, `topic_changed`, `read_transcript_tail_signal`, `discover_disk_projects`, and `list_ls_conversations_paged`.
+//!    - Excludes: Full-file token burn scanning (`agy_transcript_scan.rs`) and catalog snapshot assembly (`agy_catalog.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Never:     Never commit local pairing tokens or cockpit.db state into Git.
+//!    - Render Stage-1/2 Done badges exclusively with monochrome `✓[DONE]` (`\u2713`), never neon green `✅` (`\u2705`).
+//!    - Read at most the trailing `32 KiB` of `transcript.jsonl` read-only and ignore `"Needs Your Call: None"` or URL `?query=` parameters when detecting pending questions.
+//! 4. DATA & MUTABILITY:
+//!    - Stateless pure parsers plus bounded read-only file/loopback helpers; zero mutable state.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and URI decoding, lifecycle badge, topic-freeze, and tail-question unit tests.
 
 use std::env;
 use std::fs::{self, File};

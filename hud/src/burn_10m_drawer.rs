@@ -2,17 +2,22 @@
 //! - @file:      hud/src/burn_10m_drawer.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Calm monochrome neutral Desktop HUD pill (`10m` + 5×2-min micro-bar sparkline + weighted `k`/`M` total) and clickable top-5 burners drawer to manage quota consumption without peripheral distraction.
+//!    - Summary:   Calm monochrome neutral Desktop HUD pill (`10m` + 5×2-min micro-bar sparkline + weighted `k`/`M` total) and clickable top-5 burners drawer with nested child subagent tree.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Allows:    crate::canvas, crate::hud_actions, crate::layout, crate::state_types
+//!    - Prohibits: platform::*, windows crate, server/**, tokio, axum, webview runtimes, unsafe blocks
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep the collapsed pill strictly calm monochrome slate (no red/amber/green peripheral shifting).
-//!    - Do:        Maintain WS_EX_NOACTIVATE and MA_NOACTIVATE so Monitor-1 apps and games never lose keyboard or mouse focus.
-//!    - Never:     Never pull axum, tokio, or server crate dependencies into hud/.
+//!    - Do:        Keep the collapsed pill strictly calm monochrome slate (zero peripheral traffic-light color shifting) and normalize quiet windows against a 20k-token floor.
+//!    - Never:     Never hardcode internal model codenames or use `.unwrap()` / `.expect()` outside `#[cfg(test)]`.
+//! 4. DATA & MUTABILITY:
+//!    - Owns:      10m pill/drawer dimension constants, `format_compact_tokens`, `compute_spark_bar_heights`, `paint_burn_10m_pill`, and `paint_burn_10m_drawer`.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Tests:     `cargo clippy -p agy-hud --all-targets -- -D warnings` & `cargo test -p agy-hud`
 
-use crate::d2d_renderer::{HudCanvas, Rgba, TextAlign, TextStyle, TextVAlign};
+use crate::canvas::{HudPainter, Rect, Rgba, TextAlign, TextStyle, TextVAlign};
+use crate::hud_actions::{HudAction, HudHitBox};
 use crate::layout::FlexRowRight;
-use crate::sse_client::HudTokenBurnDto;
-use crate::todo_drawer::{HudAction, HudHitBox};
-use crate::win32_ffi::RECT;
+use crate::state_types::{HudTokenBurnDto, short_model_label};
 
 pub const BURN_10M_PILL_W: i32 = 128;
 pub const BURN_10M_HEADER_H: i32 = 36;
@@ -65,31 +70,10 @@ pub fn compute_burn_10m_drawer_height(burn: Option<&HudTokenBurnDto>) -> i32 {
     BURN_10M_HEADER_H + BURN_10M_COL_HEADER_H + rows_h + BURN_10M_BOTTOM_PAD
 }
 
-fn short_model_label(model: &str, is_carbon: bool) -> String {
-    let low = model.to_ascii_lowercase();
-    if is_carbon || low.contains("carbon") {
-        "Carbon".to_string()
-    } else if low.contains("neon") {
-        "Neon".to_string()
-    } else if low.contains("helium") {
-        "Helium".to_string()
-    } else if low.contains("hydrogen") {
-        "Hydrogen".to_string()
-    } else if low.contains("flash") {
-        "Flash".to_string()
-    } else if low.contains("pro") {
-        "Pro".to_string()
-    } else if model.trim().is_empty() {
-        "Model".to_string()
-    } else {
-        model.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
-    }
-}
-
 /// Calm neutral monochrome glass pill (`10m ▁▂▄▆█ 184k`) — zero traffic-light color shifting.
 pub fn paint_burn_10m_pill(
-    canvas: &HudCanvas<'_>,
-    rc: RECT,
+    canvas: &dyn HudPainter,
+    rc: Rect,
     burn: Option<&HudTokenBurnDto>,
     is_open: bool,
     is_hovered: bool,
@@ -109,9 +93,8 @@ pub fn paint_burn_10m_pill(
     canvas.fill_rounded_rect(rc, 6.0, bg);
     canvas.stroke_rounded_rect(rc, 6.0, border, 1.0);
 
-    // Subtle fixed window label ("10m")
     canvas.draw_text(
-        RECT {
+        Rect {
             left: rc.left + 6,
             top: rc.top,
             right: rc.left + 32,
@@ -126,7 +109,6 @@ pub fn paint_burn_10m_pill(
         true,
     );
 
-    // 5 × 2-min micro-bars (left = oldest, right = newest)
     let buckets = burn.map(|b| b.buckets_10m_2m).unwrap_or([0; 5]);
     let bar_max_h = 13.0f32;
     let heights = compute_spark_bar_heights(buckets, bar_max_h);
@@ -138,7 +120,7 @@ pub fn paint_burn_10m_pill(
     for (i, &h) in heights.iter().enumerate() {
         let bx = bars_left + (i as i32) * (bar_w + bar_gap);
         let bh = h.round() as i32;
-        let bar_rc = RECT {
+        let bar_rc = Rect {
             left: bx,
             top: baseline_y - bh,
             right: bx + bar_w,
@@ -147,7 +129,6 @@ pub fn paint_burn_10m_pill(
         let col = if buckets[i] == 0 {
             Rgba::from_u8(71, 85, 105, 0.42)
         } else if i == 4 {
-            // Newest 2-min bucket brightest cool slate
             Rgba::from_u8(203, 213, 225, 0.94)
         } else {
             Rgba::from_u8(100, 116, 139, 0.72)
@@ -155,13 +136,12 @@ pub fn paint_burn_10m_pill(
         canvas.fill_rounded_rect(bar_rc, 1.0, col);
     }
 
-    // Compact weighted k / M readout
     let total_lbl = match burn {
         Some(b) => format_compact_tokens(b.weighted_10m_tokens),
         None => "…".to_string(),
     };
     canvas.draw_text(
-        RECT {
+        Rect {
             left: bars_left + 5 * (bar_w + bar_gap) + 4,
             top: rc.top,
             right: rc.right - 6,
@@ -183,7 +163,7 @@ pub fn paint_burn_10m_pill(
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_burn_10m_drawer(
-    canvas: &HudCanvas<'_>,
+    canvas: &dyn HudPainter,
     ox: i32,
     width: i32,
     y_top: i32,
@@ -235,7 +215,7 @@ pub fn paint_burn_10m_drawer(
         None => "Last 10m Burn  •  Waiting for telemetry…".to_string(),
     };
     canvas.draw_text(
-        RECT {
+        Rect {
             left: ox + 14,
             top: hdr_y1,
             right: hrow.remaining_right() - 8,
@@ -255,7 +235,7 @@ pub fn paint_burn_10m_drawer(
 
     if burners.is_empty() {
         canvas.draw_text(
-            RECT {
+            Rect {
                 left: ox + 16,
                 top: list_top,
                 right: ox + width - 16,
@@ -272,7 +252,6 @@ pub fn paint_burn_10m_drawer(
         return;
     }
 
-    // Subtle table column header row aligned 1:1 with data rows
     let hdr_col_y1 = list_top;
     let hdr_col_y2 = list_top + BURN_10M_COL_HEADER_H;
     let hdr_fg = Rgba::from_u8(100, 116, 139, 0.88);
@@ -318,7 +297,7 @@ pub fn paint_burn_10m_drawer(
         true,
     );
     canvas.draw_text(
-        RECT {
+        Rect {
             left: ox + 22,
             top: hdr_col_y1,
             right: hcol.remaining_right() - 8,
@@ -339,7 +318,7 @@ pub fn paint_burn_10m_drawer(
         let ry1 = cur_y;
         let ry2 = ry1 + BURN_10M_ROW_H - 2;
         cur_y += BURN_10M_ROW_H;
-        let row_rc = RECT {
+        let row_rc = Rect {
             left: ox + 12,
             top: ry1,
             right: ox + width - 12,
@@ -352,14 +331,11 @@ pub fn paint_burn_10m_drawer(
         };
         canvas.fill_rounded_rect(row_rc, 5.0, row_bg);
 
-        // Right-aligned metrics columns: avg ctx | % share | weighted k/M | model badge
         let mut rcol = FlexRowRight::new(row_rc.right - 8, ry1 + 4, ry2 - 4, 8);
 
-        let rc_ctx = rcol.take(66);
-        let ctx_lbl = format_compact_tokens(row.avg_context);
         canvas.draw_text(
-            rc_ctx,
-            &ctx_lbl,
+            rcol.take(66),
+            &format_compact_tokens(row.avg_context),
             TextStyle::Small,
             Rgba::from_u8(148, 163, 184, 0.85),
             TextAlign::Right,
@@ -367,12 +343,9 @@ pub fn paint_burn_10m_drawer(
             false,
             true,
         );
-
-        let rc_share = rcol.take(46);
-        let share_lbl = format!("{:.0}%", row.share_pct);
         canvas.draw_text(
-            rc_share,
-            &share_lbl,
+            rcol.take(46),
+            &format!("{:.0}%", row.share_pct),
             TextStyle::Small,
             Rgba::from_u8(148, 163, 184, 0.92),
             TextAlign::Right,
@@ -380,12 +353,9 @@ pub fn paint_burn_10m_drawer(
             false,
             true,
         );
-
-        let rc_tok = rcol.take(54);
-        let tok_lbl = format_compact_tokens(row.weighted_tokens);
         canvas.draw_text(
-            rc_tok,
-            &tok_lbl,
+            rcol.take(54),
+            &format_compact_tokens(row.weighted_tokens),
             TextStyle::Bold,
             Rgba::from_u8(226, 232, 240, 0.98),
             TextAlign::Right,
@@ -395,7 +365,7 @@ pub fn paint_burn_10m_drawer(
         );
 
         let rc_model = rcol.take(72);
-        let model_lbl = short_model_label(&row.model, row.is_carbon);
+        let model_lbl = short_model_label(&row.model, row.is_frontier);
         canvas.draw_badge_pill(
             rc_model,
             &model_lbl,
@@ -440,13 +410,12 @@ pub fn paint_burn_10m_drawer(
             );
         }
 
-        // Subtle monochrome share bar along the bottom edge of the row
         let share_frac = (row.share_pct as f32 / 100.0).clamp(0.0, 1.0);
         let bar_full_w = (row_rc.right - row_rc.left - 8).max(0) as f32;
         let fill_w = (bar_full_w * share_frac).round() as i32;
         if fill_w > 0 {
             canvas.fill_rect(
-                RECT {
+                Rect {
                     left: row_rc.left + 4,
                     top: ry2 - 2,
                     right: row_rc.left + 4 + fill_w,
@@ -456,19 +425,21 @@ pub fn paint_burn_10m_drawer(
             );
         }
 
-        // Chat label on the left
         let turns_suffix = if row.turns == 1 {
             "1 turn".to_string()
         } else {
             format!("{} turns", row.turns)
         };
         let left_lbl = if row.subagent_count > 0 {
-            format!("{}  ·  {} (+{} sub)", row.label, turns_suffix, row.subagent_count)
+            format!(
+                "{}  ·  {} (+{} sub)",
+                row.label, turns_suffix, row.subagent_count
+            )
         } else {
             format!("{}  ·  {}", row.label, turns_suffix)
         };
         canvas.draw_text(
-            RECT {
+            Rect {
                 left: row_rc.left + 10,
                 top: ry1,
                 right: rcol.remaining_right() - 8,
@@ -483,12 +454,13 @@ pub fn paint_burn_10m_drawer(
             true,
         );
 
-        // Nested subagent rows indented directly under their parent
         let visible_subs = row.subagents.len().min(MAX_VISIBLE_SUBAGENTS_PER_PARENT);
         if visible_subs > 0 {
             let tree_x = (ox + 19) as f32 + 0.5;
             let tree_top = (ry2 - 1) as f32;
-            let tree_bottom = (cur_y + (visible_subs as i32) * BURN_10M_SUB_ROW_H - BURN_10M_SUB_ROW_H / 2) as f32;
+            let tree_bottom =
+                (cur_y + (visible_subs as i32) * BURN_10M_SUB_ROW_H - BURN_10M_SUB_ROW_H / 2)
+                    as f32;
             canvas.draw_line(
                 tree_x,
                 tree_top,
@@ -503,7 +475,7 @@ pub fn paint_burn_10m_drawer(
             let sy2 = sy1 + BURN_10M_SUB_ROW_H - 2;
             cur_y += BURN_10M_SUB_ROW_H;
 
-            let sub_rc = RECT {
+            let sub_rc = Rect {
                 left: ox + 26,
                 top: sy1,
                 right: ox + width - 12,
@@ -521,9 +493,8 @@ pub fn paint_burn_10m_drawer(
             canvas.fill_rounded_rect(sub_rc, 4.0, Rgba::from_u8(12, 19, 30, 0.50));
 
             let mut scol = FlexRowRight::new(sub_rc.right - 8, sy1 + 2, sy2 - 2, 8);
-            let sc_ctx = scol.take(66);
             canvas.draw_text(
-                sc_ctx,
+                scol.take(66),
                 &format_compact_tokens(sub.avg_context),
                 TextStyle::Small,
                 Rgba::from_u8(148, 163, 184, 0.72),
@@ -532,10 +503,8 @@ pub fn paint_burn_10m_drawer(
                 false,
                 true,
             );
-
-            let sc_share = scol.take(46);
             canvas.draw_text(
-                sc_share,
+                scol.take(46),
                 &format!("{:.0}%", sub.share_pct),
                 TextStyle::Small,
                 Rgba::from_u8(148, 163, 184, 0.78),
@@ -544,10 +513,8 @@ pub fn paint_burn_10m_drawer(
                 false,
                 true,
             );
-
-            let sc_tok = scol.take(54);
             canvas.draw_text(
-                sc_tok,
+                scol.take(54),
                 &format_compact_tokens(sub.weighted_tokens),
                 TextStyle::Small,
                 Rgba::from_u8(203, 213, 225, 0.90),
@@ -558,7 +525,7 @@ pub fn paint_burn_10m_drawer(
             );
 
             let sc_model = scol.take(72);
-            let sub_model_lbl = short_model_label(&sub.model, sub.is_carbon);
+            let sub_model_lbl = short_model_label(&sub.model, sub.is_frontier);
             canvas.draw_badge_pill(
                 sc_model,
                 &sub_model_lbl,
@@ -573,7 +540,7 @@ pub fn paint_burn_10m_drawer(
             let sub_fill_w = (sub_bar_w * sub_share_frac).round() as i32;
             if sub_fill_w > 0 {
                 canvas.fill_rect(
-                    RECT {
+                    Rect {
                         left: sub_rc.left + 4,
                         top: sy2 - 1,
                         right: sub_rc.left + 4 + sub_fill_w,
@@ -590,7 +557,7 @@ pub fn paint_burn_10m_drawer(
             };
             let sub_lbl = format!("↳ {}  ·  {}", sub.label, sub_turns);
             canvas.draw_text(
-                RECT {
+                Rect {
                     left: sub_rc.left + 8,
                     top: sy1,
                     right: scol.remaining_right() - 8,
@@ -611,6 +578,7 @@ pub fn paint_burn_10m_drawer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_types::{HudBurn10mBurnerDto, HudBurn10mChildDto};
 
     #[test]
     fn formats_compact_tokens_cleanly() {
@@ -633,23 +601,25 @@ mod tests {
     }
 
     #[test]
-    fn drawer_height_clamps_to_five_rows() {
+    fn drawer_height_clamps_to_five_rows_and_includes_nested_subagents() {
         assert_eq!(
             compute_burn_10m_drawer_height(None),
             BURN_10M_HEADER_H + BURN_10M_ROW_H + BURN_10M_BOTTOM_PAD
         );
-    }
 
-    #[test]
-    fn drawer_height_includes_nested_subagent_rows() {
-        use crate::sse_client::{HudBurn10mBurnerDto, HudBurn10mChildDto};
         let burn = HudTokenBurnDto {
             top_burners_10m: vec![HudBurn10mBurnerDto {
                 label: "Parent".to_string(),
                 subagent_count: 2,
                 subagents: vec![
-                    HudBurn10mChildDto { label: "self (325442)".to_string(), ..Default::default() },
-                    HudBurn10mChildDto { label: "self (b7f0be)".to_string(), ..Default::default() },
+                    HudBurn10mChildDto {
+                        label: "self (325442)".to_string(),
+                        ..Default::default()
+                    },
+                    HudBurn10mChildDto {
+                        label: "self (b7f0be)".to_string(),
+                        ..Default::default()
+                    },
                 ],
                 ..Default::default()
             }],
@@ -657,7 +627,11 @@ mod tests {
         };
         assert_eq!(
             compute_burn_10m_drawer_height(Some(&burn)),
-            BURN_10M_HEADER_H + BURN_10M_COL_HEADER_H + BURN_10M_ROW_H + 2 * BURN_10M_SUB_ROW_H + BURN_10M_BOTTOM_PAD
+            BURN_10M_HEADER_H
+                + BURN_10M_COL_HEADER_H
+                + BURN_10M_ROW_H
+                + 2 * BURN_10M_SUB_ROW_H
+                + BURN_10M_BOTTOM_PAD
         );
     }
 }

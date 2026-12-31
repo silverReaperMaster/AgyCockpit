@@ -2,16 +2,22 @@
 //! - @file:      server/src/antigravity_bridge.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Standalone Antigravity IDE bridge: LS pairing enrichment, SessionStart/PostToolUse/Stop run-state telemetry, zero-idle GetConversation poller, CreateConversation launcher, Q&A 1-chat-floor anchor spawner, and canonical SHA-256 project color spine.
+//!    - Standalone Antigravity IDE bridge: lifecycle hook receiver (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`), RAM-only LS pairing ingestion, zero-idle `GetConversation` poller, `CreateConversation` launcher, Q&A 1-chat-floor anchor spawner, and SHA-256 project color spine.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `BridgeHub`, `BridgeSession`, `BridgeStatus`, `BridgeHookRequest`, `BridgeLaunchRequest`, `resolve_default_project_spine`, `sha256_hex`, and `spawn_bridge_session_poller`.
+//!    - Excludes: Low-level Connect HTTP+JSON transport (`antigravity_rpc.rs`) and `LsPairing` RAM storage (`store.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Keep ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN strictly in ~/.agy-cockpit/cockpit.db and process RAM; never return raw CSRF tokens in HTTP/MCP responses.
-//!    - Do:        Poll ConversationService/GetConversation only while at least one tracked session is Running so idle CPU and network overhead stay zero.
+//!    - Forward `ls_address` and `csrf_token` exclusively to `CockpitStore::upsert_ls_pairing` in process RAM; never write session nonces to SQLite or expose them in `BridgeStatus`.
+//!    - Poll `ConversationService/GetConversation` only while `>= 1` tracked session is `Running` so idle CPU and network overhead stay `0`.
+//! 4. DATA & MUTABILITY:
+//!    - Caps in-memory `BridgeHubInner::sessions` at `200` entries inside `Arc<Mutex<BridgeHubInner>>`, evicting oldest non-running sessions first.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and deterministic project spine + lifecycle transition unit tests.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -129,7 +135,10 @@ fn session_key(conv_id: &str, target_path: &str) -> String {
     if target_path.trim().is_empty() {
         format!("conv::{conv_id}")
     } else {
-        format!("{conv_id}::{}", target_path.trim().replace('\\', "/").to_ascii_lowercase())
+        format!(
+            "{conv_id}::{}",
+            target_path.trim().replace('\\', "/").to_ascii_lowercase()
+        )
     }
 }
 
@@ -153,18 +162,20 @@ fn cap_sessions(sessions: &mut HashMap<String, BridgeSession>) {
 /// Pure zero-crate SHA-256 returning the full 8-word big-endian state.
 fn sha256_words(data: &[u8]) -> [u32; 8] {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64) * 8;
     let mut msg = data.to_vec();
@@ -187,13 +198,20 @@ fn sha256_words(data: &[u8]) -> [u32; 8] {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -234,8 +252,10 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Canonical deterministic SHA-256 7-circle project color spine.
-/// Returns `(default_label, color_icon, spine_hex)`. Custom labels/colors belong in `~/.agy-cockpit/cockpit.db` (`cockpit_projects`).
-pub fn resolve_default_project_spine(project_id: &str) -> (&'static str, &'static str, &'static str) {
+/// Returns `(default_label, color_icon, spine_hex)`. Custom overrides belong in `~/.agy-cockpit/cockpit.db` (`cockpit_projects`).
+pub fn resolve_default_project_spine(
+    project_id: &str,
+) -> (&'static str, &'static str, &'static str) {
     let pid = project_id.trim();
     match pid {
         "" | "outside-of-project" => ("Scratch", "\u{1F7E1}", "#eab308"),
@@ -257,7 +277,7 @@ pub fn resolve_default_project_spine(project_id: &str) -> (&'static str, &'stati
 }
 
 impl CockpitStore {
-    /// Unified Antigravity lifecycle hook receiver (`SessionStart`, `PostToolUse`, `Stop`) + LS pairing enrichment.
+    /// Unified Antigravity lifecycle hook receiver (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`) + RAM-only LS pairing ingestion.
     pub fn handle_bridge_hook(&self, req: BridgeHookRequest) -> Result<Value, String> {
         let addr = req
             .ls_address
@@ -270,7 +290,6 @@ impl CockpitStore {
         let conv_id = req.conversation_id.trim().to_string();
         let mut agy_pid = req.agy_project_id.trim().to_string();
 
-        // Enrich missing agy_project_id from live ConversationService when credentials + conversation_id exist.
         if agy_pid.is_empty()
             && !conv_id.is_empty()
             && !addr.is_empty()
@@ -292,19 +311,12 @@ impl CockpitStore {
 
         let ts = now_ms();
         if !addr.is_empty() && !tok.is_empty() {
-            let slot = if agy_pid.is_empty() { "__default__" } else { &agy_pid };
-            let conn = self.open_local_conn()?;
-            conn.execute(
-                "INSERT INTO ls_pairings (slot_key, ls_address, csrf_token, agy_project_id, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(slot_key) DO UPDATE SET
-                   ls_address = excluded.ls_address,
-                   csrf_token = excluded.csrf_token,
-                   agy_project_id = excluded.agy_project_id,
-                   updated_at_ms = excluded.updated_at_ms",
-                params![slot, addr, tok, agy_pid, ts as i64],
-            )
-            .map_err(|e| e.to_string())?;
+            let slot = if agy_pid.is_empty() {
+                "__default__"
+            } else {
+                &agy_pid
+            };
+            self.upsert_ls_pairing(slot, &addr, &tok, &agy_pid, ts);
         }
 
         let ws_path = req
@@ -375,40 +387,13 @@ impl CockpitStore {
         }))
     }
 
-    /// Public Antigravity bridge status (`GET /api/bridge/status`); never leaks CSRF tokens.
+    /// Public Antigravity bridge status (`GET /api/bridge/status`); reads RAM-only pairing metadata and never exposes CSRF tokens.
     pub fn get_bridge_status(
         &self,
         probe_reachability: bool,
         project_filter: Option<&str>,
     ) -> Result<BridgeStatus, String> {
-        let conn = self.open_local_read_conn()?;
-        let paired_projects: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM ls_pairings WHERE ls_address != '' AND csrf_token != ''",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as usize;
-        let mut stmt = conn
-            .prepare(
-                "SELECT ls_address, csrf_token, updated_at_ms
-                 FROM ls_pairings
-                 WHERE ls_address != '' AND csrf_token != ''
-                 ORDER BY updated_at_ms DESC LIMIT 5",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows: Vec<(String, String, u64)> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
+        let (paired_projects, rows) = self.ls_pairing_candidates_for_status();
 
         let (paired, reachable, ls_address, last_paired_ms) = if rows.is_empty() {
             (false, false, String::new(), 0)
@@ -439,7 +424,9 @@ impl CockpitStore {
             (true, true, addr.clone(), *ts)
         };
 
-        let filter_norm = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let filter_norm = project_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut sessions: Vec<BridgeSession> = self
             .bridge
             .inner
@@ -474,7 +461,7 @@ impl CockpitStore {
     ) -> Result<BridgeLaunchResponse, String> {
         let (ls_addr, csrf) = self
             .resolve_ls_creds()
-            .ok_or_else(|| "Antigravity Language Server is not paired yet".to_string())?;
+            .ok_or_else(|| "Local ConversationService session is not connected yet".to_string())?;
         let pid = req.agy_project_id.trim().to_string();
         let (_, default_icon, _) = resolve_default_project_spine(&pid);
         let title = if req.title.trim().is_empty() {
@@ -537,9 +524,10 @@ impl CockpitStore {
 
         if has_prompt {
             let mut guard = self.bridge.inner.lock().map_err(|e| e.to_string())?;
-            guard
-                .sessions
-                .insert(session_key(&conv_id, &session.target_path), session.clone());
+            guard.sessions.insert(
+                session_key(&conv_id, &session.target_path),
+                session.clone(),
+            );
             cap_sessions(&mut guard.sessions);
         }
         self.emit("bridge_sessions_updated", &pid, &conv_id);
@@ -618,7 +606,7 @@ impl CockpitStore {
         self.get_bridge_status(false, None)
     }
 
-    /// Zero-idle-cost single polling pass: only calls `GetConversation` if >= 1 tracked session is `Running`.
+    /// Zero-idle-cost single polling pass: only calls `GetConversation` if `>= 1` tracked session is `Running`.
     pub fn poll_running_bridge_sessions_once(&self) {
         let running: Vec<(String, String)> = {
             let Ok(guard) = self.bridge.inner.lock() else {
@@ -660,7 +648,9 @@ impl CockpitStore {
                 let mut flipped = false;
                 if let Ok(mut guard) = self.bridge.inner.lock() {
                     for sess in guard.sessions.values_mut() {
-                        if sess.conversation_id == conv_id && sess.status == BridgeRunStatus::Running {
+                        if sess.conversation_id == conv_id
+                            && sess.status == BridgeRunStatus::Running
+                        {
                             sess.status = BridgeRunStatus::ReadyToAudit;
                             sess.updated_at_ms = ts;
                             flipped = true;
@@ -683,7 +673,8 @@ pub fn spawn_bridge_session_poller(store: CockpitStore) {
         loop {
             interval.tick().await;
             let st = store.clone();
-            let _ = tokio::task::spawn_blocking(move || st.poll_running_bridge_sessions_once()).await;
+            let _ = tokio::task::spawn_blocking(move || st.poll_running_bridge_sessions_once())
+                .await;
         }
     });
 }
@@ -702,9 +693,10 @@ mod tests {
             resolve_default_project_spine(""),
             ("Scratch", "\u{1F7E1}", "#eab308")
         );
-        // Any UUID gets a deterministic circle + hex (never empty or gray square)
-        let (lbl1, icon1, hex1) = resolve_default_project_spine("11111111-2222-3333-4444-555555555555");
-        let (_, icon2, hex2) = resolve_default_project_spine("11111111-2222-3333-4444-555555555555");
+        let (lbl1, icon1, hex1) =
+            resolve_default_project_spine("11111111-2222-3333-4444-555555555555");
+        let (_, icon2, hex2) =
+            resolve_default_project_spine("11111111-2222-3333-4444-555555555555");
         assert_eq!(lbl1, "");
         assert_eq!(icon1, icon2);
         assert_eq!(hex1, hex2);

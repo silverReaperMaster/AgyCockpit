@@ -1,5 +1,5 @@
 {
-  "agy-cockpit-pairing-and-autostart": {
+  "agy-cockpit-lifecycle-and-autostart": {
     "enabled": true,
     "SessionStart": [
       {

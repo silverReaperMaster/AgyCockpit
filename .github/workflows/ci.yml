@@ -51,3 +51,26 @@ jobs:
 
       - name: Release build
         run: cargo build --release --workspace
+
+  verify-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate POSIX hook syntax
+        run: sh -n plugin/hooks/agy_cockpit_hook.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (macOS)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (macOS)
+        run: cargo test --workspace
+
+      - name: Release build (macOS)
+        run: cargo build --release --workspace

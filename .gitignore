@@ -2,9 +2,8 @@
 node_modules/
 /TODOS.md
 /SIDETRACKS.md
-/docs/*/
 /scratch/
-*.features.md
+/_staging/
 *.pdb
 *.db
 *.db-wal

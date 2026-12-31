@@ -2,11 +2,17 @@
 //! - @file:      server/src/hotswap.rs
 //!
 //! 1. RESPONSIBILITY:
-//!    - Summary:   Shadow-binary runner (`~/.agy-cockpit/bin/`) and lock-free target rebuild watcher enabling LNK1104-free cargo builds and `< 200 ms` server hot-restart, plus `agy-hud.exe` shadow staging.
+//!    - Shadow-binary staging (`~/.agy-cockpit/bin/`) and lock-free `target/` rebuild watcher enabling `LNK1104`-free `cargo build` runs and `< 200 ms` hot-restart handoffs.
+//! 2. SCOPE & BOUNDARIES:
+//!    - Owns: `BootstrapMode`, `ShadowWatchRuntime`, `StagedRebuild`, `prepare_process`, `stage_to_shadow`, `stage_hud_if_available`, `spawn_shadow_process`, and `spawn_rebuild_watcher`.
+//!    - Excludes: Tokio Axum listener handoff bind retry (`main.rs`) and HUD process watchdog (`agy_cockpit.rs`).
 //! 3. INVARIANTS & CONSTRAINTS:
-//!    - Do:        Shadow-run `agy-cockpit-server` and `agy-hud` from `~/.agy-cockpit/bin/` (skipping `--mcp` stdio and `--no-shadow`) and retire locked shadow `.exe`s via NTFS `.old.exe` rename.
-//!    - Do:        Require 2 settled `(len, mtime)` ticks plus a changed 64-bit FNV-1a binary hash before hot-restarting, and defer hotswap while live `ask_architect` waiters are in-flight.
-//!    - Never:     Shadow-fork `--mcp` stdio sessions or launch `agy-hud.exe` directly from `target/`.
+//!    - Require `2` settled `(len, mtime_ns)` ticks plus a changed 64-bit FNV-1a binary hash before hot-restarting, and defer hotswap up to `95 s` while live `ask_architect` waiters are active.
+//!    - Never shadow-fork `--mcp` stdio sessions or launch `agy-hud` directly out of `target/`.
+//! 4. DATA & MUTABILITY:
+//!    - Atomically stages binaries into `~/.agy-cockpit/bin/` via PID/timestamp temp files and retires locked `.exe` files to `.old.exe`.
+//! 5. VERIFICATION & SIGN-OFF:
+//!    - Verified via `cargo clippy -p agy-cockpit-server --all-targets -- -D warnings` and `stage_to_shadow_copies_and_deduplicates_identical_binaries` unit tests.
 
 use std::env;
 use std::fs::{self, File};
@@ -117,6 +123,7 @@ pub fn compute_binary_hash(path: &Path) -> Option<u64> {
 
 pub fn cleanup_stale_shadow_files(shadow_dir: &Path, bin_name: &str) {
     let current_key = env::current_exe().ok().map(|p| norm_path_key(&p));
+    let exe_suffix = env::consts::EXE_SUFFIX;
     let stem_prefix = format!("{}-", bin_name.trim_end_matches(".exe")).to_ascii_lowercase();
     let Ok(entries) = fs::read_dir(shadow_dir) else {
         return;
@@ -130,11 +137,19 @@ pub fn cleanup_stale_shadow_files(shadow_dir: &Path, bin_name: &str) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_fallback_exe = name.starts_with(&stem_prefix) && name.ends_with(".exe");
+        let is_fallback_bin = name.starts_with(&stem_prefix)
+            && if exe_suffix.is_empty() {
+                name[stem_prefix.len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                    && name.len() > stem_prefix.len()
+            } else {
+                name.ends_with(exe_suffix)
+            };
         if name.ends_with(".old.exe")
             || name.ends_with(".old")
             || name.ends_with(".tmp")
-            || is_fallback_exe
+            || is_fallback_bin
         {
             let _ = fs::remove_file(&path);
         }
@@ -177,8 +192,9 @@ pub fn stage_to_shadow(src: &Path, shadow_dir: &Path, bin_name: &str) -> Result<
     let tmp = shadow_dir.join(format!(".{bin_name}.{pid}.{ts}.tmp"));
     fs::copy(src, &tmp).map_err(|e| format!("copy to shadow tmp: {e}"))?;
 
+    let exe_suffix = env::consts::EXE_SUFFIX;
     if dest.exists() && fs::remove_file(&dest).is_err() {
-        let retired = shadow_dir.join(format!("{bin_name}.{pid}.{ts}.old.exe"));
+        let retired = shadow_dir.join(format!("{bin_name}.{pid}.{ts}.old{exe_suffix}"));
         let _ = fs::rename(&dest, &retired);
     }
 
@@ -187,7 +203,7 @@ pub fn stage_to_shadow(src: &Path, shadow_dir: &Path, bin_name: &str) -> Result<
     }
 
     let stem = bin_name.trim_end_matches(".exe");
-    let fallback = shadow_dir.join(format!("{stem}-{ts}.exe"));
+    let fallback = shadow_dir.join(format!("{stem}-{ts}{exe_suffix}"));
     if let Err(e) = fs::rename(&tmp, &fallback) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("rename shadow fallback: {e}"));
@@ -317,12 +333,7 @@ pub fn spawn_shadow_process(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::platform::configure_no_window_command(&mut cmd);
 
     cmd.spawn()
         .map(|_| ())

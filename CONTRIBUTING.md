@@ -41,6 +41,7 @@ Commit the regenerated `server/assets/cockpit.html` alongside your source edits.
 
 - **Zero crate bloat in `hud/`:** Keep `hud/Cargo.toml` limited to `serde`, `serde_json`, and `windows` (`0.58`). Never pull `tokio` or `axum` into `hud/`.
 - **Zero-focus-steal HUD:** Preserve `WS_EX_NOACTIVATE`, `MA_NOACTIVATE`, and `0 Hz` idle redraw behavior.
+- **Zero OAuth/model-stream access & Marketplace brand hygiene:** Never read, store, or proxy Google OAuth tokens, account entitlements, or model inference streams (use only the documented local loopback `ConversationService` address and ephemeral CSRF session nonce from lifecycle hooks), and keep `plugin/plugin.json` `name`/`displayName` starting with `AgyCockpit` rather than `Antigravity` (`agy plugin validate --strict`).
 - **No personal paths or project IDs:** Do not hardcode machine-local drive paths, usernames, or private project UUIDs/names. Use `cockpit_projects` overrides in `~/.agy-cockpit/cockpit.db` and deterministic SHA-256 colors.
 - **Opt-in destructive actions:** Background auto-archiving (`auto_archive_done`) and 4-hour close-triage (`close_triage_enabled`) must remain opt-in (`false` on fresh installs) and protect the Active-project 1-chat floor.
 - **Markdown filename casing:** Use lowercase `kebab-case.md` for regular docs and `ALL_CAPS.md` only for canonical entrypoints (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, `TODOS.md`, `SIDETRACKS.md`).
