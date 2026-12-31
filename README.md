@@ -167,7 +167,9 @@ Once the **AgyCockpit** plugin is enabled in Antigravity, you can steer the floa
 - **Node.js** (`20+`) — *optional; `server/assets/cockpit.html` is pre-bundled, so Node is only needed if editing `server/assets/*.mjs`*
 
 ### One-Command Install (Recommended)
-**From a prebuilt GitHub Release `.zip` (no Rust toolchain needed):** extract the archive and run:
+
+#### Windows (`x64`)
+**From a prebuilt GitHub Release `.zip` (no Rust toolchain needed):** extract `AgyCockpit-<tag>-windows-x64.zip` from [GitHub Releases](https://github.com/silverReaperMaster/AgyCockpit/releases) and run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Autostart
 ```
@@ -177,7 +179,24 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Autostart
 ```
 This stages `agy-cockpit-server.exe`, `agy-hud.exe`, and `favicon.ico` into `~/.agy-cockpit/`, installs `plugin/` into `~/.gemini/config/plugins/agy-cockpit/`, creates a starter `~/.agy-cockpit/TODOS.md`, generates a local loopback `auth.token`, persists your port in `~/.agy-cockpit/port.cfg`, starts the detached daemon (zero VBScript), and runs `--doctor`.
 
-Afterwards, enable **AgyCockpit** in Antigravity's **Plugins Manager** and send 1 message in any chat so the lifecycle hook connects your local loopback session.
+#### macOS (`Apple Silicon / arm64`)
+**From a prebuilt GitHub Release `.tar.gz` (no Rust toolchain needed):** extract `AgyCockpit-<tag>-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/silverReaperMaster/AgyCockpit/releases) and run:
+```bash
+tar -xzf AgyCockpit-<tag>-macos-arm64.tar.gz
+cd AgyCockpit-<tag>-macos-arm64
+./agy-cockpit-server --install  # Stages binaries into ~/.agy-cockpit/bin/, installs plugin into ~/.gemini/config/plugins/agy-cockpit/, and creates a local loopback auth.token + starter TODOS.md
+./agy-cockpit-server --daemon   # Starts the detached local loopback server on 127.0.0.1:4320 in the background
+./agy-cockpit-server --doctor   # Verifies binaries, local loopback auth.token, SQLite DB, plugin files, and live :4320/api/health
+```
+**From source (Rust `1.89+` + Xcode Command Line Tools):**
+```bash
+cargo build --release --workspace
+./target/release/agy-cockpit-server --install
+./target/release/agy-cockpit-server --daemon
+./target/release/agy-cockpit-server --doctor
+```
+
+Afterwards (on Windows or macOS), enable **AgyCockpit** in Antigravity's **Plugins Manager**, send 1 message in any chat so the lifecycle hook connects your local loopback session, and say **"Show the HUD"** (or launch `~/.agy-cockpit/bin/agy-hud`).
 
 ### Manual Build & Health Check
 ```powershell
