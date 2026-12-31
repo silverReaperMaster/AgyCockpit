@@ -198,6 +198,8 @@ cargo build --release --workspace
 
 Afterwards (on Windows or macOS), enable **AgyCockpit** in Antigravity's **Plugins Manager**, send 1 message in any chat so the lifecycle hook connects your local loopback session, and say **"Show the HUD"** (or launch `~/.agy-cockpit/bin/agy-hud`).
 
+> **How `auth.token` is secured:** Generated locally from the OS CSPRNG (`BCryptGenRandom` on Windows / `/dev/urandom` on macOS & Linux), stored owner-only (`0600` on POSIX) inside `~/.agy-cockpit/auth.token`, accepted strictly on `127.0.0.1` with `Host`/`Origin` DNS-rebinding checks, and never placed in browser URLs or history (standalone browser views exchange a 30s single-use ticket for an `HttpOnly; SameSite=Strict` cookie). It is a local AgyCockpit API password only — never a Google or cloud credential.
+
 ### Manual Build & Health Check
 ```powershell
 cargo test --workspace
